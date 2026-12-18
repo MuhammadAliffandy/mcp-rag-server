@@ -67,3 +67,9 @@ Only after the captured responses pass this check should live report generation 
 ## Q1.2 source-coverage failure
 
 The later DGX run completed Q1.1 and failed the exact-once coverage check in Q1.2. An array with N entries does not guarantee N distinct sources; the screenshot alone does not expose which source was repeated or omitted. Reviewed-source output is now keyed by required source slots. Each slot owns its quote-ID enum and cannot select another source's quote. The canonical report format remains an array after strict slot validation. Regression tests cover missing slots, duplicate selections, cross-source IDs, duplicate JSON keys, retry diagnostics and the real LangChain request serializer with a mock HTTP endpoint. These tests do not establish live Ollama success or clinical entailment.
+
+## Transport timeout after schema validation changes
+
+A later screenshot shows `openai.APITimeoutError`, which is a transport/response-wait failure rather than a citation rejection. The prior local-model client allowed a 180-second timeout with two SDK retries, while reviewed-source requests still contained long bibliographies that the model no longer needed. Neither fact by itself proves the DGX service's root cause; service/GPU state was not observed directly.
+
+The report path now uses compact source context, an explicit configurable timeout, zero hidden transport retries, question-scoped failure messages, waiting heartbeats and atomic validated-block checkpoints. Local tests simulate real OpenAI/httpx timeout wrapping, verify one underlying request with retries disabled, and exercise failure/resume without repeating completed questions. A real-source context-size audit verifies that no quote candidate was removed. Live DGX throughput and clinical quality still require verification.

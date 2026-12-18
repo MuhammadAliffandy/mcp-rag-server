@@ -7,11 +7,15 @@ import json
 import re
 import time
 import unicodedata
+import threading
+import hashlib
 
 from PineBioML.clinical import ClinicalDataset, ROOT
 from PineBioML.report.source_references import reviewed_reference, preflight_references
+from PineBioML.report.checkpoints import CheckpointError, digest, load_checkpoint, save_checkpoint
 
 QUESTIONS = json.loads(Path(__file__).with_name('questions_20261215.json').read_text())
+_MODEL_HEARTBEAT_SECONDS = 30.0
 SELECT = {
  'Q1.1': ['partial','mes'], 'Q1.2':['partial','mes','nancy','labs'], 'Q1.3':['prognostic','demographics','extent','psc','mes','labs','current','past'],
  'Q2.1':['remission','mes','nancy','labs'], 'Q2.2':['remission','partial','mes','nancy','labs','index_medication','adjustment'],
@@ -246,6 +250,10 @@ class ModelOutputError(ValueError):
     """Safe report-generation error; never includes raw model/patient text."""
 
 
+class ModelRequestError(ModelOutputError):
+    """Transport failed before an output could be validated."""
+
+
 def parse_model_json(content):
     if isinstance(content, list):
         if not all(isinstance(block, dict) and block.get('type') == 'text'
@@ -412,6 +420,51 @@ def resolve_evidence_selections(output, catalogue):
     return {**output, 'evidence': evidence}
 
 
+def model_source_context(passages, catalogue):
+    """Reviewed references need quote text, not repeated PDF bibliographies/proofs."""
+    contexts = []
+    for index, passage in enumerate(passages, 1):
+        reference = reviewed_reference(passage)
+        if reference:
+            context = {key: passage[key] for key in ['source_id', 'source', 'tier', 'page'] if key in passage}
+            context['publication_reference'] = {key: reference[key] for key in ['citation', 'year', 'study_kind']}
+            if reference.get('warning'):
+                context['publication_reference']['warning'] = reference['warning']
+            context['required_evidence_fields'] = ['quote_id', 'statement']
+        else:
+            # Legacy test inputs still require bibliography for model metadata.
+            context = {key: value for key, value in passage.items() if key != 'text'}
+            context['source_year_candidates'] = source_years(passage)
+            context['required_evidence_fields'] = ['quote_id', 'statement', 'citation', 'year']
+        context['evidence_slot'] = f'S{index}'
+        context['quote_candidates'] = [{'quote_id': key, 'text': choice['quote']}
+                                       for key, choice in catalogue.items() if choice['source_id'] == passage['source_id']]
+        contexts.append(context)
+    return contexts
+
+
+def request_failure_kind(error):
+    if isinstance(error, TimeoutError):
+        return 'timeout'
+    try:
+        from openai import APITimeoutError, APIConnectionError
+        if isinstance(error, APITimeoutError):
+            return 'timeout'
+        if isinstance(error, APIConnectionError):
+            return 'connection'
+    except ImportError:
+        pass
+    try:
+        import httpx
+        if isinstance(error, httpx.TimeoutException):
+            return 'timeout'
+        if isinstance(error, httpx.TransportError):
+            return 'connection'
+    except ImportError:
+        pass
+    return None
+
+
 def request_model_output(llm, instructions, payload, passages, category, progress=None):
     """One correction attempt, with the original evidence validation preserved."""
     emit = progress or (lambda message: None)
@@ -420,20 +473,7 @@ def request_model_output(llm, instructions, payload, passages, category, progres
         raise ModelOutputError(f'{category}: a retrieved passage has no usable quotation. No report was exported.')
     response_format = report_response_format(passages, payload.get('computed_answer'), category)
     wire_payload = dict(payload)
-    wire_payload['retrieved_passages'] = [
-        {**{key: value for key, value in p.items() if key != 'text'},
-         'source_year_candidates': source_years(p),
-         'quote_candidates': [{'quote_id': key, 'text': choice['quote']}
-                              for key, choice in catalogue.items() if choice['source_id'] == p['source_id']]}
-        for p in passages]
-    for index, (wire, passage) in enumerate(zip(wire_payload['retrieved_passages'], passages), 1):
-        wire['evidence_slot'] = f'S{index}'
-        reference = reviewed_reference(passage)
-        if reference:
-            wire['publication_reference'] = reference
-            wire['required_evidence_fields'] = ['quote_id', 'statement']
-        else:
-            wire['required_evidence_fields'] = ['quote_id', 'statement', 'citation', 'year']
+    wire_payload['retrieved_passages'] = model_source_context(passages, catalogue)
     if passages and all(reviewed_reference(p) for p in passages):
         instructions += ('\nEVIDENCE TRANSPORT CONTRACT: evidence is an OBJECT, not an array. '
                          'It must have exactly one required property per source: '
@@ -455,10 +495,32 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                      + json.dumps(response_format['json_schema']['schema'], ensure_ascii=False))
     correction = ''
     for attempt in range(1, 3):
-        emit(f'{category}: model request {attempt}/2 started')
+        human = json.dumps(wire_payload, ensure_ascii=False)
+        emit(f'{category}: model request {attempt}/2 started; input {len(instructions + correction) + len(human)} characters')
         started = time.monotonic()
-        response = model.invoke([('system', instructions + correction),
-                               ('human', json.dumps(wire_payload, ensure_ascii=False))])
+        finished = threading.Event()
+        def heartbeat():
+            while not finished.wait(_MODEL_HEARTBEAT_SECONDS):
+                emit(f'{category}: waiting for model ({time.monotonic()-started:.0f}s elapsed)')
+        worker = threading.Thread(target=heartbeat, name=f'colonosense-heartbeat-{category}', daemon=True) if progress is not None else None
+        if worker:
+            worker.start()
+        try:
+            response = model.invoke([('system', instructions + correction), ('human', human)])
+        except Exception as error:
+            kind = request_failure_kind(error)
+            if kind is None:
+                raise
+            elapsed = time.monotonic() - started
+            emit(f'{category}: model {kind} failure after {elapsed:.1f}s; stopping this run')
+            raise ModelRequestError(f'{category}: model {kind} failure after {elapsed:.1f}s. '
+                                   'No automatic transport retry was made by the report client. '
+                                   'Check model-service load/reachability and rerun the CLI with --resume. '
+                                   'Previously checkpointed questions remain saved.') from None
+        finally:
+            finished.set()
+            if worker:
+                worker.join(timeout=1)
         content = response.content
         metadata = getattr(response, 'response_metadata', {}) or {}
         truncated = metadata.get('finish_reason') == 'length' or metadata.get('done_reason') == 'length'
@@ -497,7 +559,8 @@ def request_model_output(llm, instructions, payload, passages, category, progres
 
 
 
-def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retrieve,progress=None,require_reviewed=True):
+def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retrieve,progress=None,require_reviewed=True,
+                    checkpoint_path=None,resume=False,model_timeout_seconds=300.0):
     emit = progress or (lambda message: None)
     emit('Building deterministic patient summary')
     s=(dataset or ClinicalDataset()).summary(patient_id,entered_date)
@@ -512,9 +575,44 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         emit('Preflight: reviewed bibliographic metadata verified')
     if llm is None:
         from PineBioML.model.llm_factory import get_llm
-        llm=get_llm(temperature=0,max_tokens=2500)
+        llm=get_llm(temperature=0,max_tokens=2500,timeout_seconds=model_timeout_seconds,max_retries=0)
+        emit(f'Model: {llm.model_name}; response timeout: {model_timeout_seconds:g}s; SDK transport retries: 0')
     blocks={}
+    fingerprint = None
+    if checkpoint_path is not None:
+        if not require_reviewed:
+            raise ModelOutputError('Checkpointing requires reviewed-source preflight')
+        code_paths = [Path(__file__), Path(__file__).with_name('source_references.py'),
+                      Path(__file__).with_name('checkpoints.py'), Path(__file__).with_name('questions_20261215.json'),
+                      Path(__file__).with_name('reviewed_references.json'), ROOT/'PineBioML/clinical.py',
+                      ROOT/'PineBioML/model/llm_factory.py']
+        model_config = {key: str(getattr(llm, key, None)) for key in
+                        ['model_name', 'openai_api_base', 'temperature', 'max_tokens']}
+        model_config['client_type'] = type(llm).__module__ + '.' + type(llm).__qualname__
+        fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config,
+                                  code={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}))
+        try:
+            blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS) if resume else {}
+            previous = {}
+            for category, block in blocks.items():
+                if (block.get('heading') != f'{category} {QUESTIONS[category]["question"]}'
+                        or block.get('patient_data_used') != patient_data(s,category)):
+                    raise CheckpointError('Checkpoint patient data or question heading is invalid')
+                fixed = fixed_answer(s,category,previous)
+                if fixed is not None and block.get('answer') != fixed:
+                    raise CheckpointError('Checkpoint computed decision is invalid')
+                chosen = [] if block['answer'].startswith(('Cannot be determined','Not applicable:')) else retrieved[category]
+                validate_model_output({key:block[key] for key in ['answer','rationale','evidence','flags']},chosen)
+                previous[category] = block
+            save_checkpoint(checkpoint_path,fingerprint,blocks)
+        except (CheckpointError, OSError, ValueError, KeyError, TypeError) as error:
+            message = str(error) if isinstance(error, CheckpointError) else 'Checkpoint validation or write failed'
+            raise ModelOutputError(message) from None
+        emit(f'Checkpoint ready: {len(blocks)} validated question(s) available')
     for cat,spec in QUESTIONS.items():
+        if cat in blocks:
+            emit(f'{cat}: resumed from validated checkpoint')
+            continue
         fixed=fixed_answer(s,cat,blocks)
         skip=fixed is not None and fixed.startswith(('Not applicable:','Cannot be determined'))
         emit(f'{cat}: retrieving guideline passages' if not skip else f'{cat}: applying not-applicable/missing-data rule')
@@ -543,6 +641,11 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         blocks[cat]['flags']=list(dict.fromkeys(flags+output['flags']))
         if output['answer'].startswith(('Not applicable:','Cannot be determined')):blocks[cat]['evidence']=[]
         blocks[cat]['sources']={p['source_id']:{k:p[k] for k in ['tier','source','page']} for p in passages}
+        if checkpoint_path is not None:
+            try:
+                save_checkpoint(checkpoint_path,fingerprint,blocks)
+            except OSError:
+                raise ModelOutputError(f'{cat}: could not write checkpoint; stopping before further model requests') from None
         emit(f'{cat}: completed')
     return dict(schema_version='2026-12-15',header={k:s[k] for k in ['patient_id','entered_date','index_date','gap_days','age','sex','disease_duration_years','extent']},generated_date=date.today().strftime('%Y/%m/%d'),blocks=blocks)
 

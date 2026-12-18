@@ -55,10 +55,10 @@ def main():
     print('Checking configured model; no patient records are loaded.', flush=True)
     try:
         if args.real_sources:
-            diagnose_source_corpus(get_llm(temperature=0, max_tokens=2500),
+            diagnose_source_corpus(get_llm(temperature=0, max_tokens=2500, timeout_seconds=300, max_retries=0),
                                    progress=lambda message: print(message, flush=True))
         else:
-            diagnose_report_model(get_llm(temperature=0, max_tokens=900),
+            diagnose_report_model(get_llm(temperature=0, max_tokens=900, timeout_seconds=300, max_retries=0),
                                   progress=lambda message: print(message, flush=True))
     except ModelOutputError as error:
         raise SystemExit(str(error))

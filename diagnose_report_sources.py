@@ -12,7 +12,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from PineBioML.clinical import ROOT
 from PineBioML.report.clinical_report import (
-    ModelOutputError, parse_model_json, quote_catalogue, resolve_evidence_selections,
+    ModelOutputError, ModelRequestError, parse_model_json, quote_catalogue, resolve_evidence_selections,
     retrieve, source_years, validate_model_output,
     evidence_source_slots,
 )
@@ -282,13 +282,16 @@ def main():
     exit_code = 0
     if args.run_model:
         from PineBioML.model.llm_factory import get_llm
-        model = get_llm(temperature=0, max_tokens=2500)
+        model = get_llm(temperature=0, max_tokens=2500, timeout_seconds=300, max_retries=0)
         dossier['runtime'] = runtime_info(model)
         traced_model = TraceModel(model, dossier, output)
         try:
             diagnose_source_corpus(traced_model, progress=lambda text: print(text, flush=True),
                                    retriever=lambda _: passages)
             dossier['status'] = 'CONTRACT_PASS_CLINICAL_UNVALIDATED'
+        except ModelRequestError as error:
+            dossier.update(status='MODEL_REQUEST_FAILED', request_error=str(error))
+            exit_code = 1
         except ModelOutputError as error:
             dossier.update(status='MODEL_VALIDATION_FAILED', validation_error=str(error))
             exit_code = 1

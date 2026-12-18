@@ -10,5 +10,5 @@ START_PATIENT=${2:-1}
 END_PATIENT=${3:-62}
 export PYTHONUNBUFFERED=1
 for ((patient=START_PATIENT; patient<=END_PATIENT; patient++)); do
-    python -u clinical_report.py --patient-id "$patient" --entered-date "$ENTERED_DATE"
+    python -u clinical_report.py --patient-id "$patient" --entered-date "$ENTERED_DATE" --resume
 done
