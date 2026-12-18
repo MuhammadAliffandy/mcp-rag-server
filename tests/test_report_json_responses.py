@@ -71,7 +71,7 @@ class ResponseTests(unittest.TestCase):
 class SchemaTests(unittest.TestCase):
     def test_schema_requires_nested_evidence_fields_and_disallows_extras(self):
         from PineBioML.report.clinical_report import report_response_format
-        fmt = report_response_format([{'source_id': 'source:p2'}], 'No.')
+        fmt = report_response_format([{'source_id': 'source:p2', 'text': 'A sufficient verbatim supporting quotation.'}], 'No.')
         self.assertEqual(fmt['type'], 'json_schema')
         self.assertTrue(fmt['json_schema']['strict'])
         schema = fmt['json_schema']['schema']
@@ -80,9 +80,9 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(schema['properties']['answer']['enum'], ['No.'])
         evidence = schema['properties']['evidence']
         self.assertEqual((evidence['minItems'], evidence['maxItems']), (1, 1))
-        self.assertEqual(evidence['items']['required'], ['source_id', 'quote', 'statement', 'citation', 'year'])
+        self.assertEqual(evidence['items']['required'], ['quote_id', 'statement', 'citation', 'year'])
         self.assertFalse(evidence['items']['additionalProperties'])
-        self.assertEqual(evidence['items']['properties']['source_id']['enum'], ['source:p2'])
+        self.assertEqual(evidence['items']['properties']['quote_id']['enum'], ['S1Q1'])
 
     def test_schema_bound_to_model_and_present_in_prompt(self):
         class FakeModel:
@@ -109,8 +109,8 @@ class SchemaTests(unittest.TestCase):
                 return SimpleNamespace(content=json.dumps(VALID))
         model = FakeModel()
         self.assertEqual(request_model_output(model, 'JSON only', {}, [], 'Q1.1'), VALID)
-        self.assertIn('source_id, quote, statement, citation, year', model.retry_prompt)
-        self.assertIn('"answer": ""', model.retry_prompt)
+        self.assertIn('quote_id, statement, citation, year', model.retry_prompt)
+        self.assertIn('required schema', model.retry_prompt)
 
     def test_expected_schema_does_not_accept_incomplete_evidence(self):
         class FakeModel:
@@ -118,3 +118,99 @@ class SchemaTests(unittest.TestCase):
                 return SimpleNamespace(content=json.dumps(dict(VALID, evidence=[dict(source_id='known', statement='unsupported')])) )
         with self.assertRaisesRegex(ModelOutputError, 'required: source_id, quote, statement, citation, year'):
             request_model_output(FakeModel(), 'JSON only', {}, [], 'Q1.1')
+
+
+class QuoteSelectionTests(unittest.TestCase):
+    @staticmethod
+    def passage():
+        return dict(source_id='known:p1', source='Tier 1_Test_2026.pdf', tier=1, page=1,
+                    bibliography='Test Society 2026',
+                    text='A verbatim guideline statement with punctuation, CRP <0.5 mg/dL and a unicode µ symbol.')
+
+    def test_selected_id_restores_exact_source_and_quote(self):
+        from PineBioML.report.clinical_report import quote_catalogue, resolve_evidence_selections
+        passage = self.passage()
+        catalogue = quote_catalogue([passage], 'Q1.2')
+        raw = dict(VALID, evidence=[dict(quote_id='S1Q1', statement='Supported statement.', citation='Test Society, 2026', year=2026)])
+        result = resolve_evidence_selections(raw, catalogue)
+        self.assertEqual(result['evidence'][0]['quote'], passage['text'])
+        self.assertEqual(result['evidence'][0]['source_id'], 'known:p1')
+
+    def test_unknown_id_is_rejected_without_quote_fabrication(self):
+        from PineBioML.report.clinical_report import resolve_evidence_selections
+        with self.assertRaisesRegex(ValueError, 'not in the supplied quote catalogue'):
+            resolve_evidence_selections(dict(VALID, evidence=[dict(quote_id='invented', statement='x', citation='x', year=2026)]), {})
+
+    def test_catalogue_spans_are_all_real_source_substrings(self):
+        from PineBioML.report.clinical_report import quote_catalogue
+        passage = self.passage()
+        passage['text'] = '\n'.join(f'Word{i} remission' for i in range(900))
+        catalogue = quote_catalogue([passage], 'Q1.2')
+        self.assertLessEqual(len(catalogue), 6)
+        for choice in catalogue.values():
+            self.assertIn(choice['quote'], ' '.join(passage['text'].split()))
+
+    def test_model_selects_instead_of_retyping_evidence(self):
+        class FakeModel:
+            def bind(self, **kwargs):
+                self.schema = kwargs['response_format']
+                return self
+            def invoke(self, messages):
+                self.payload = json.loads(messages[-1][1])
+                return SimpleNamespace(content=json.dumps(dict(VALID, evidence=[dict(quote_id='S1Q1', statement='A supported recommendation.', citation='Test Society, 2026', year=2026)])))
+        model = FakeModel()
+        output = request_model_output(model, 'Original instructions.', {}, [self.passage()], 'Q1.2')
+        self.assertNotIn('quote_id', output['evidence'][0])
+        self.assertEqual(output['evidence'][0]['quote'], self.passage()['text'])
+        self.assertNotIn('text', model.payload['retrieved_passages'][0])
+        self.assertEqual(model.payload['retrieved_passages'][0]['quote_candidates'][0]['quote_id'], 'S1Q1')
+        props = model.schema['json_schema']['schema']['properties']['evidence']['items']['properties']
+        self.assertEqual(props['statement']['minLength'], 1)
+        self.assertEqual(props['citation']['minLength'], 1)
+        self.assertEqual(props['year']['enum'], [2026])
+
+    def test_repeated_source_selection_cannot_omit_another_source(self):
+        class FakeModel:
+            def invoke(self, messages):
+                entry = dict(quote_id='S1Q1', statement='A supported recommendation.', citation='Test Society, 2026', year=2026)
+                return SimpleNamespace(content=json.dumps(dict(VALID, evidence=[entry, entry])))
+        first = self.passage()
+        second = dict(first, source_id='other:p1')
+        with self.assertRaisesRegex(ModelOutputError, 'Every retrieved source'):
+            request_model_output(FakeModel(), 'Original instructions.', {}, [first, second], 'Q1.2')
+
+    def test_empty_statement_still_rejected_with_valid_quote_id(self):
+        class FakeModel:
+            def invoke(self, messages):
+                entry = dict(quote_id='S1Q1', statement='', citation='Test Society, 2026', year=2026)
+                return SimpleNamespace(content=json.dumps(dict(VALID, evidence=[entry])))
+        with self.assertRaisesRegex(ModelOutputError, 'nonempty strings'):
+            request_model_output(FakeModel(), 'Original instructions.', {}, [self.passage()], 'Q1.2')
+
+
+class LangChainTransportTest(unittest.TestCase):
+    def test_schema_and_catalogue_survive_actual_client_serialization(self):
+        try:
+            import httpx
+            from langchain_openai import ChatOpenAI
+        except ImportError:
+            self.skipTest('Optional LangChain transport dependencies are not installed')
+        captured = []
+        def handler(request):
+            payload = json.loads(request.content)
+            captured.append(payload)
+            content = dict(VALID, evidence=[dict(quote_id='S1Q1', statement='A supported recommendation.', citation='Test Society, 2026', year=2026)])
+            return httpx.Response(200, json={
+                'id': 'mock-response', 'object': 'chat.completion', 'created': 0,
+                'model': 'local-test-model',
+                'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': json.dumps(content)}, 'finish_reason': 'stop'}],
+                'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            model = ChatOpenAI(model='local-test-model', api_key='test-placeholder',
+                               base_url='http://mock.invalid/v1', http_client=client, max_retries=0)
+            result = request_model_output(model, 'JSON only.', {}, [QuoteSelectionTests.passage()], 'Q1.2')
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]['response_format']['type'], 'json_schema')
+        props = captured[0]['response_format']['json_schema']['schema']['properties']['evidence']['items']['properties']
+        self.assertEqual(props['quote_id']['enum'], ['S1Q1'])
+        self.assertEqual(result['evidence'][0]['quote'], QuoteSelectionTests.passage()['text'])
