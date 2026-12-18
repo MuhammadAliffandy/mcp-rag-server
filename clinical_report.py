@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 from PineBioML.clinical import ClinicalDataset
-from PineBioML.report.clinical_report import generate_report, export_docx
+from PineBioML.report.clinical_report import generate_report, export_docx, ModelOutputError
 
 
 def main():
@@ -21,7 +21,11 @@ def main():
         path=args.output_dir/(stem+'_summary.json')
         path.write_text(json.dumps(summary,ensure_ascii=False,indent=2))
     else:
-        report=generate_report(args.patient_id,args.entered_date,dataset=dataset)
+        try:
+            report=generate_report(args.patient_id,args.entered_date,dataset=dataset,
+                                   progress=lambda message: print(message, flush=True))
+        except ModelOutputError as error:
+            parser.exit(1, f'{error}\n')
         path=args.output_dir/(stem+'.docx')
         export_docx(report,path)
         path.with_suffix('.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
