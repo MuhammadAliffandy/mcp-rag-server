@@ -15,7 +15,11 @@ def load_patient_data(file_path: str) -> List[PatientProfile]:
     ext = os.path.splitext(file_path)[1].lower()
     try:
         if ext == '.xlsx' or ext == '.xls':
-            df = pd.read_excel(file_path, header=1)
+            from PineBioML.clinical import ClinicalDataset, DATASET
+            if os.path.basename(file_path) == DATASET.name:
+                df = ClinicalDataset(file_path).anonymous_tables()['UC_baseline'].drop_duplicates('id')
+            else:
+                df = pd.read_excel(file_path, header=1)
         elif ext == '.csv':
             df = pd.read_csv(file_path)
         else:

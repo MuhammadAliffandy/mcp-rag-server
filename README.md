@@ -175,3 +175,10 @@ The test data is downloaded from [LinkedOmicsKB](https://kb.linkedomics.org/)
 # Questions
 If you encounter any issues or have any questions while using this software or website, you are welcome to ask or discuss them in GitHub Issues. We will do our best to provide assistance and answers there.
 
+
+## December 2026 client revision
+
+For the current workbook, anonymous patient numbering, entered-date selection,
+STRIDE-III rules, revised 18-question reports and DGX migration commands, see
+[the revision guide](REVISION_20261215.md). The older evaluation dashboards use
+retired rules; their historical scores do not validate the revised reports.

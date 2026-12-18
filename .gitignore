@@ -40,7 +40,7 @@ wheels/
 # ============================================================
 # Internal Docs — Large Medical PDFs & Patient Excel (185MB+)
 # ============================================================
-internal_docs/
+/internal_docs/*
 
 # ============================================================
 # Vector Databases & Storage
@@ -172,3 +172,16 @@ eval_results/
 screenshots/
 thesis_and_helpers/
 
+
+# Client revision inputs and private derived clinical artifacts
+Colonosense Revision/
+clinical_reports/
+chroma_db_20260501/
+tmp/
+!PineBioML/report/questions_20261215.json
+
+# Track only the current revision workbook and STRIDE-III reference.
+!/internal_docs/UC_20260501(follow_up_20260211)_long.xlsx
+!/internal_docs/Guidelines as RAG/
+/internal_docs/Guidelines as RAG/*
+!/internal_docs/Guidelines as RAG/Tier 1_GM_IOIBD_STRIDE-III_2026.pdf

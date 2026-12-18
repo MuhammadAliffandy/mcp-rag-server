@@ -28,7 +28,7 @@ sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 load_dotenv()
 
 # ── constants ─────────────────────────────────────────────────────────────────
-EXCEL_FILE = "internal_docs/AI_UC_20260304(follow_up_20260211)_long.xlsx"
+EXCEL_FILE = "internal_docs/UC_20260501(follow_up_20260211)_long.xlsx"
 EVAL_DATE  = datetime.datetime(2026, 2, 11)
 
 SHEET_HEADER = {
@@ -46,6 +46,7 @@ def extract_ground_truth(pid) -> dict:
     Reads the raw Excel file and computes all clinical ground-truth values.
     Returns a dict with pre-calculated expected values.
     """
+    raise RuntimeError("Legacy evaluator retired; use the December 2026 clinical summary and regression suite.")
     gt = {"patient_id": pid, "errors": []}
 
     try:
@@ -751,4 +752,5 @@ def main():
 
 
 if __name__ == "__main__":
+    raise SystemExit("Legacy evaluator retired: use python -m unittest tests/test_clinical_revision.py and python clinical_report.py --patient-id N --entered-date YYYY-MM-DD")
     main()

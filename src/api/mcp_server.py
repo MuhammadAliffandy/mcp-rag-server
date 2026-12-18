@@ -53,7 +53,7 @@ mcp = FastMCP("Medical-PineBioML-Server")
 rag_engine = RAGEngine()
 
 STATE_DIR = os.path.join(project_root, ".mcp_state")
-TABULAR_DATA_PATH = os.path.join(project_root, "temp_uploads/tabular_data.json")
+TABULAR_DATA_PATH = os.path.join(project_root, "temp_uploads/tabular_data_20260501.json")
 INTERNAL_KNOWLEDGE_PATH = os.path.join(project_root, "internal_docs")
 
 # Centralized output directory for PineBioML visualizations
@@ -453,7 +453,9 @@ def ingest_medical_files(directory_path: str, doc_type: str = "internal_patient"
 
 @mcp.tool()
 def smart_intent_dispatch(question: str, patient_id_filter: Optional[str] = None, chat_history: Optional[list] = None) -> str:
-    """Intelligently plans medical data analysis tasks."""
+    """Intelligently plans exploratory analysis; revised clinical decisions use the dated report tool."""
+    if re.search(r"remission|prognos|treat.to.target|medication.*adjust|pregnan|surveillance|disease severity|Q[1-6]\.[1-4]|clinical report", question, re.I):
+        return json.dumps({"answer": "Use the Clinical report form with an anonymous patient number and entered date for the revised STRIDE-III assessment.", "tool": "rag", "tasks": [], "rag_context": ""})
     try:
         schema = ""
         if os.path.exists(TABULAR_DATA_PATH):
@@ -496,7 +498,7 @@ def extract_data_from_rag(
     Args:
         query: Natural language query to find data (e.g., "clinical data", "patient records")
         file_pattern: Optional glob pattern to match files (e.g., "*.xlsx", "Test_AI*.xlsx")
-        save_to_session: If True, save to temp_uploads/tabular_data.json
+        save_to_session: If True, save to temp_uploads/tabular_data_20260501.json
     
     Returns:
         String with format: "success|||Data extracted: N rows, M columns" or "error|||message"
@@ -589,338 +591,20 @@ def query_exprag_hybrid(question: str, patient_data: str = "{}") -> str:
         return json.dumps({"error": str(e)})
 
 @mcp.tool()
-def query_core_rag(patient_id: str, query_intent: str) -> str:
-    """
-    Fetches longitudinal patient context (Excel, PDFs, symptom scores, clinical events).
-    Uses COMPREHENSIVE multi-sheet extraction from ChromaDB to ensure ALL patient data
-    (UC_baseline, UC_cpy, UC_lab, UC_histo, UC_med) is retrieved.
-    After retrieval, enriches raw data with clinical interpretations (risk flags, warnings).
-    """
-    try:
-        pine_log(f"🔍 Core RAG: fetching data for Patient '{patient_id}' - Intent: {query_intent}")
-        
-        raw_data = None
-        clean_id = str(patient_id).strip().lower()
-        
-        # ──────────────────────────────────────────────────────────────────
-        # STRATEGY 1: COMPREHENSIVE MULTI-SHEET EXTRACTION (Primary)
-        # Pull ALL tabular_row documents for this patient from ChromaDB,
-        # group by sheet_name, and build structured raw data.
-        # This ensures MES, Nancy, lab, med data from ALL sheets is included.
-        # ──────────────────────────────────────────────────────────────────
-        try:
-            all_docs = rag_engine.vector_store.get(
-                where={"type": "tabular_row"},
-                include=["documents", "metadatas"]
-            )
-            
-            patient_rows_by_sheet = {}
-            total_matches = 0
-            
-            if all_docs and all_docs.get("documents"):
-                for doc_text, meta in zip(all_docs["documents"], all_docs["metadatas"]):
-                    p_ids = str(meta.get("patient_ids", "")).lower().strip()
-                    # Match patient ID flexibly: "5", "5.0", "patient_5", "id 5", etc.
-                    id_variants = [clean_id, f"{clean_id}.0", f"patient_{clean_id}", f"id {clean_id}", f"id{clean_id}"]
-                    if any(v == p_ids or v in p_ids.split(',') for v in id_variants):
-                        sheet = meta.get("sheet_name", "Unknown")
-                        if sheet not in patient_rows_by_sheet:
-                            patient_rows_by_sheet[sheet] = []
-                        patient_rows_by_sheet[sheet].append(doc_text)
-                        total_matches += 1
-            
-            if total_matches > 0:
-                pine_log(f"✅ Core RAG: Comprehensive extraction found {total_matches} rows across {len(patient_rows_by_sheet)} sheets: {list(patient_rows_by_sheet.keys())}")
-                
-                # Build structured raw data grouped by sheet
-                structured_parts = []
-                for sheet_name, rows in patient_rows_by_sheet.items():
-                    structured_parts.append(f"\n=== SHEET: {sheet_name} ===")
-                    for row in rows:
-                        structured_parts.append(row)
-                
-                raw_data_string = "\n".join(structured_parts)
-                
-                # Perform deterministic python math before feeding LLM
-                def calculate_clinical_metrics(data_str: str) -> str:
-                    import re
-                    import datetime
-                    
-                    current_date = datetime.datetime(2026, 2, 11)
-                    results = []
-                    
-                    birthday_match = re.search(r'\bbirthday:\s*(\d{4}-\d{2}-\d{2})', data_str, re.IGNORECASE)
-                    date_onset_match = re.search(r'\bdate_onset:\s*(\d{4}-\d{2}-\d{2})', data_str, re.IGNORECASE)
-                    
-                    if birthday_match and date_onset_match:
-                        try:
-                            b_dt = datetime.datetime.strptime(birthday_match.group(1), "%Y-%m-%d")
-                            d_dt = datetime.datetime.strptime(date_onset_match.group(1), "%Y-%m-%d")
-                            age_at_dx = (d_dt - b_dt).days / 365.25
-                            results.append(f"- Age at Diagnosis: {age_at_dx:.1f} years")
-                        except Exception as e:
-                            pine_log(f"Math Error Age: {e}")
-                    
-                    start_dates = re.findall(r'\bstart_date:\s*(\d{4}-\d{2}-\d{2})', data_str, re.IGNORECASE)
-                    if start_dates:
-                        for sd_str in set(start_dates):
-                            try:
-                                sd_dt = datetime.datetime.strptime(sd_str, "%Y-%m-%d")
-                                weeks = (current_date - sd_dt).days / 7.0
-                                results.append(f"- Medication Duration from {sd_str}: {weeks:.1f} weeks")
-                            except Exception:
-                                pass
-                                
-                    mes_vals = []
-                    for seg in ['mes_a', 'mes_t', 'mes_d', 'mes_s', 'mes_r']:
-                        matches = re.findall(rf'\b{seg}:\s*(\d+(?:\.\d+)?)\b', data_str, re.IGNORECASE)
-                        mes_vals.extend([float(m) for m in matches])
-                    
-                    if mes_vals:
-                        results.append(f"- MAX(MES): {max(mes_vals)}")
-                    else:
-                        results.append("- MAX(MES): Data Unavailable")
-                        
-                    nancy_vals = []
-                    for seg in ['nancy_a', 'nancy_t', 'nancy_d', 'nancy_s', 'nancy_r']:
-                        matches = re.findall(rf'\b{seg}:\s*(\d+(?:\.\d+)?)\b', data_str, re.IGNORECASE)
-                        nancy_vals.extend([float(m) for m in matches])
-                        
-                    if nancy_vals:
-                        results.append(f"- MAX(Nancy): {max(nancy_vals)}")
-                    else:
-                        results.append("- MAX(Nancy): Data Unavailable")
-                        
-                    if not results:
-                        return ""
-                    return "\n\n=== DETERMINISTIC PYTHON CALCULATIONS (TRUST THIS) ===\n" + "\n".join(results) + "\n======================================================\n"
+def query_core_rag(patient_id: str, query_intent: str, entered_date: str = "") -> str:
+    """Return an anonymous deterministic summary. entered_date is required (YYYY-MM-DD)."""
+    if not entered_date:
+        return "An entered date is required. Use the Clinical report form with an anonymous patient number and entered date."
+    from PineBioML.clinical import ClinicalDataset
+    return json.dumps(ClinicalDataset().summary(patient_id, entered_date), ensure_ascii=False)
 
-                deterministic_math = calculate_clinical_metrics(raw_data_string)
-                raw_data = raw_data_string + deterministic_math
-            else:
-                pine_log(f"⚠️ Core RAG: No tabular rows found for Patient {patient_id} via comprehensive extraction")
-        except Exception as comp_err:
-            pine_log(f"⚠️ Core RAG: Comprehensive extraction error: {comp_err}")
 
-        # ──────────────────────────────────────────────────────────────────
-        # MANDATORY EXCEL BASELINE ANCHOR
-        # Directly read the UC Excel file and inject a guaranteed structured
-        # patient data block regardless of what ChromaDB returned.
-        # This prevents any category from receiving "Not provided" for core fields.
-        # ──────────────────────────────────────────────────────────────────
-        try:
-            import datetime as _dt
-            _EVAL_DATE   = _dt.datetime(2026, 2, 11)
-            _EXCEL_FILE  = os.path.join(INTERNAL_KNOWLEDGE_PATH,
-                "AI_UC_20260304(follow_up_20260211)_long.xlsx")
-            _SHEET_HDR   = {"UC_baseline": 1, "UC_cpy": 0, "UC_lab": 0, "UC_histo": 0, "UC_med": 1}
+@mcp.tool()
+def generate_clinical_report(patient_id: int, entered_date: str) -> str:
+    """Generate the revised 18-question report from an anonymous patient number and entered date."""
+    from PineBioML.report.clinical_report import generate_report
+    return json.dumps(generate_report(patient_id, entered_date), ensure_ascii=False)
 
-            def _pid_match(df, pid):
-                try:
-                    pid_i = int(float(pid))
-                    return df[df["id"].apply(
-                        lambda x: int(float(x)) if pd.notnull(x)
-                                  and str(x).replace(".", "", 1).replace("-","",1).isdigit() else -999
-                    ) == pid_i]
-                except Exception:
-                    return df[df["id"].astype(str).str.strip() == str(pid)]
-
-            anchor_lines = ["\n\n=== ✅ STRUCTURED PATIENT ANCHOR (direct Excel — TRUST ALL VALUES) ==="]
-
-            # --- UC_baseline ---
-            df_b  = pd.read_excel(_EXCEL_FILE, sheet_name="UC_baseline", header=_SHEET_HDR["UC_baseline"])
-            b_rows = _pid_match(df_b, patient_id)
-            if not b_rows.empty:
-                b = b_rows.iloc[-1]
-                anchor_lines.append("[UC_baseline]")
-                for col in ["id","bl_mayo_total","bl_mayo_s","bl_mayo_b","bl_mayo_p",
-                             "date_onset","birthday","extent","psc","family_hx_crc",
-                             "sex","age","smoking","duration"]:
-                    if col in b.index and pd.notnull(b[col]):
-                        val = b[col]
-                        if col == "age":
-                            try:
-                                val = round(float(val), 1)
-                            except Exception:
-                                pass
-                        elif col == "sex":
-                            val_s = str(val).strip().lower()
-                            if val_s in ("0", "0.0", "f", "female"):
-                                val = "Female"
-                            elif val_s in ("1", "1.0", "m", "male"):
-                                val = "Male"
-                        elif col == "smoking":
-                            val_s = str(val).strip().lower()
-                            if val_s in ("1", "1.0", "yes", "true"):
-                                val = "Yes (Smoker)"
-                            elif val_s in ("0", "0.0", "no", "false"):
-                                val = "No (Non-smoker)"
-                        anchor_lines.append(f"  {col}: {val}")
-                # Compute age at diagnosis
-                try:
-                    onset = pd.to_datetime(b["date_onset"])
-                    bday  = pd.to_datetime(b["birthday"])
-                    anchor_lines.append(f"  age_at_diagnosis: {round((onset - bday).days / 365.25, 1)} years")
-                except Exception:
-                    pass
-
-            # --- UC_cpy (MES) ---
-            df_c  = pd.read_excel(_EXCEL_FILE, sheet_name="UC_cpy",  header=_SHEET_HDR["UC_cpy"])
-            c_rows = _pid_match(df_c, patient_id)
-            if not c_rows.empty:
-                lc    = c_rows.sort_values("date_cpy").iloc[-1]
-                anchor_lines.append("[UC_cpy — latest colonoscopy]")
-                anchor_lines.append(f"  date_cpy: {lc.get('date_cpy', 'N/A')}")
-                mes_dict = {}
-                for seg in ["mes_a","mes_t","mes_d","mes_s","mes_r"]:
-                    if seg in lc.index and pd.notnull(lc[seg]):
-                        val = float(lc[seg])
-                        mes_dict[seg] = val
-                        anchor_lines.append(f"  {seg}: {val}")
-                if mes_dict:
-                    anchor_lines.append(f"  MAX(MES): {max(mes_dict.values())}")
-
-            # --- UC_histo (Nancy) ---
-            df_h  = pd.read_excel(_EXCEL_FILE, sheet_name="UC_histo", header=_SHEET_HDR["UC_histo"])
-            h_rows = _pid_match(df_h, patient_id)
-            if not h_rows.empty:
-                lh    = h_rows.sort_values("date_cpy").iloc[-1]
-                anchor_lines.append("[UC_histo — latest histology]")
-                nancy_dict = {}
-                for seg in ["nancy_a","nancy_t","nancy_d","nancy_s","nancy_r"]:
-                    if seg in lh.index and pd.notnull(lh[seg]):
-                        val = float(lh[seg])
-                        nancy_dict[seg] = val
-                        anchor_lines.append(f"  {seg}: {val}")
-                if nancy_dict:
-                    anchor_lines.append(f"  MAX(Nancy): {max(nancy_dict.values())}")
-
-            # --- UC_lab ---
-            df_l  = pd.read_excel(_EXCEL_FILE, sheet_name="UC_lab",  header=_SHEET_HDR["UC_lab"])
-            l_rows = _pid_match(df_l, patient_id)
-            if not l_rows.empty:
-                anchor_lines.append("[UC_lab — latest values]")
-                for item, label in [("crp","CRP (mg/dL)"),("fc","FC (µg/g)"),("alb","Albumin (g/dL)")]:
-                    rows = l_rows[l_rows["lab_item"].astype(str).str.lower() == item]
-                    if not rows.empty:
-                        rows = rows.sort_values("lab_date")
-                        anchor_lines.append(f"  {label}: {rows.iloc[-1]['lab_value']}  (date: {rows.iloc[-1]['lab_date']})")
-
-            # --- UC_med ---
-            df_m  = pd.read_excel(_EXCEL_FILE, sheet_name="UC_med",  header=_SHEET_HDR["UC_med"])
-            m_rows = _pid_match(df_m, patient_id).copy()
-            if not m_rows.empty:
-                m_rows["start_date"] = pd.to_datetime(m_rows["start_date"], errors="coerce")
-                m_rows["end_date"]   = pd.to_datetime(m_rows["end_date"],   errors="coerce")
-                active = []
-                for _, row in m_rows.iterrows():
-                    st_, en = row["start_date"], row["end_date"]
-                    if pd.notnull(st_) and st_ <= _EVAL_DATE:
-                        if pd.isnull(en) or en >= _EVAL_DATE:
-                            dur_w = round(((_EVAL_DATE - st_).days) / 7.0, 1)
-                            active.append(
-                                f"  {row.get('med_name','?')}  class={row.get('med_class','?')}  "
-                                f"dose={row.get('dose','?')}  route={row.get('route','?')}  "
-                                f"interval={row.get('interval','?')}  "
-                                f"start={str(st_.date())}  duration={dur_w}w"
-                            )
-                if active:
-                    anchor_lines.append("[UC_med — active medications]")
-                    anchor_lines.extend(active)
-                    # steroid dependency
-                    strd = [r for _, r in m_rows.iterrows()
-                            if r.get("med_class") == 2
-                            and "cortiment" not in str(r.get("med_name","")).lower()
-                            and (pd.isnull(r["end_date"]) or r["end_date"] >= _EVAL_DATE)
-                            and pd.notnull(r["start_date"])
-                            and round((_EVAL_DATE - r["start_date"]).days / 7.0, 1) > 12]
-                    anchor_lines.append(f"  STEROID_DEPENDENT: {'Yes' if strd else 'No'}")
-
-            # Force explicit LLM extraction mapping
-            anchor_lines.append("\n=== CRITICAL DETERMINISTIC SUMMARY (USE THESE EXACT VALUES) ===")
-            bl_t = b.get('bl_mayo_total', 0.0) if 'b' in locals() and pd.notnull(b.get('bl_mayo_total')) else 0.0
-            n_max = max(nancy_dict.values()) if 'nancy_dict' in locals() and nancy_dict else 0.0
-            m_max = max(mes_dict.values()) if 'mes_dict' in locals() and mes_dict else 0.0
-            anchor_lines.append(f"PARTIAL_MAYO_SCORE_CALCULATED: {float(bl_t):.1f}")
-            anchor_lines.append(f"MAX_MES_SCORE_CALCULATED: {float(m_max):.1f}")
-            anchor_lines.append(f"TOTAL_MAYO_SCORE_CALCULATED: {float(bl_t + m_max):.1f}")
-            anchor_lines.append(f"MAX_NANCY_SCORE_CALCULATED: {float(n_max):.1f}")
-            if 'active' in locals() and active:
-                anchor_lines.append("ACTIVE_MEDICATIONS_SUMMARY:")
-                for act in active: anchor_lines.append(act)
-            else:
-                anchor_lines.append("ACTIVE_MEDICATIONS_SUMMARY: None")
-            
-            anchor_lines.append("=== END PATIENT ANCHOR ===")
-            anchor_block = "\n".join(anchor_lines)
-
-            if raw_data:
-                raw_data = anchor_block + "\n\n" + raw_data
-            else:
-                raw_data = anchor_block
-            pine_log(f"✅ Core RAG: Mandatory Excel anchor injected ({len(anchor_block)} chars)")
-        except Exception as anchor_err:
-            pine_log(f"⚠️ Core RAG: Excel anchor injection failed: {anchor_err}")
-
-        
-        # ──────────────────────────────────────────────────────────────────
-        # STRATEGY 2: Exact search fallback (for non-tabular docs like PDFs)
-        # ──────────────────────────────────────────────────────────────────
-        if not raw_data:
-            res, hits = rag_engine.exact_search(f"patient {patient_id}", patient_id_filter=patient_id)
-            
-            if hits and "No exact matches found" not in str(res):
-                pine_log(f"✅ Core RAG: exact search found {len(hits)} hits for Patient {patient_id}")
-                raw_data = res
-        
-        # STRATEGY 3: Semantic vector search fallback
-        if not raw_data:
-            pine_log(f"🔄 Core RAG: falling back to semantic search for '{query_intent}' (Patient {patient_id})")
-            scoped_query = f"Patient {patient_id}: {query_intent}"
-            answer, sources = rag_engine.query(scoped_query, patient_id_filter=patient_id)
-            
-            if answer and len(str(answer).strip()) > 10 and "Not ready" not in str(answer):
-                pine_log(f"✅ Core RAG: semantic search returned answer ({len(str(answer))} chars)")
-                raw_data = str(answer)
-        
-        if not raw_data:
-            return f"No patient data found for Patient {patient_id} regarding '{query_intent}'."
-        
-        # === CLINICAL DATA ENRICHMENT ===
-        # Pass raw data through the Clinical Data Parser to add risk flags & interpretations
-        try:
-            from PineBioML.prompts.clinical_parser import (
-                CLINICAL_DATA_PARSER_SYSTEM,
-                CLINICAL_DATA_PARSER_PROMPT
-            )
-            from PineBioML.model.llm_factory import get_llm
-            
-            pine_log(f"🧬 Core RAG: Enriching raw data with clinical interpretations... ({len(raw_data)} chars)")
-            llm = get_llm(model_name="gpt-4o-mini", temperature=0.1)
-            
-            enrichment_prompt = CLINICAL_DATA_PARSER_PROMPT.format(
-                raw_data=raw_data[:50000],
-                query_intent=query_intent
-            )
-            
-            enriched = llm.invoke([
-                ("system", CLINICAL_DATA_PARSER_SYSTEM),
-                ("human", enrichment_prompt)
-            ]).content
-            
-            pine_log(f"✅ Core RAG: Clinical enrichment complete ({len(enriched)} chars)")
-            
-            # Append the raw structured dictionary so synthesis prompts can reliably extract exact keys
-            final_output = f"{enriched}\n\n=== ✅ STRUCTURED PATIENT ANCHOR (TRUST ALL VALUES) ===\n{raw_data}\n=== END PATIENT ANCHOR ==="
-            return final_output
-
-        except Exception as enrich_err:
-            pine_log(f"⚠️ Core RAG: Enrichment failed ({enrich_err}), returning raw data")
-            return raw_data
-        
-    except Exception as e:
-        pine_log(f"❌ Core RAG Error: {e}")
-        return f"⚠️ Could not retrieve core patient data: {str(e)}"
 
 @mcp.tool()
 def query_guard_rag(query_intent: str) -> str:

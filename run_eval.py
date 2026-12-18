@@ -27,7 +27,7 @@ from dotenv import load_dotenv
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 load_dotenv()
 
-EXCEL_FILE = "internal_docs/AI_UC_20260304(follow_up_20260211)_long.xlsx"
+EXCEL_FILE = "internal_docs/UC_20260501(follow_up_20260211)_long.xlsx"
 EVAL_DATE  = datetime.datetime(2026, 2, 11)
 
 # Correct header rows per sheet (confirmed by inspection)
@@ -104,6 +104,7 @@ def _match(df, pid):
         return df[df["id"].astype(str).str.strip() == str(pid)]
 
 def extract_gt(pid) -> dict:
+    raise RuntimeError("Legacy evaluator retired; use the December 2026 clinical summary and regression suite.")
     gt = {"patient_id": str(pid)}
     try:
         # ── UC_baseline ──────────────────────────────────────────────────────
@@ -727,4 +728,5 @@ def main():
 
 
 if __name__ == "__main__":
+    raise SystemExit("Legacy evaluator retired: use python -m unittest tests/test_clinical_revision.py and python clinical_report.py --patient-id N --entered-date YYYY-MM-DD")
     main()

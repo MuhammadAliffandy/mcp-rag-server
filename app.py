@@ -28,6 +28,30 @@ server_params = StdioServerParameters(
     env={**os.environ, "PYTHONPATH": APP_DIR}
 )
 
+# Revised report generation is independent of legacy chat orchestration.
+with st.sidebar.expander("Clinical report (December 2026)", expanded=True):
+    with st.form("clinical_report_form"):
+        report_patient = st.number_input("Anonymous patient number", min_value=1, max_value=62, step=1)
+        report_date = st.date_input("Entered date")
+        generate_report_requested = st.form_submit_button("Generate 18-question report")
+    if generate_report_requested:
+        st.session_state.pop("revised_report_docx", None)
+        with st.spinner("Building patient summary and consulting guidelines..."):
+            try:
+                from PineBioML.report.clinical_report import generate_report, export_docx
+                from io import BytesIO
+                report = generate_report(int(report_patient), report_date.isoformat())
+                report_buffer = BytesIO()
+                export_docx(report, report_buffer)
+                st.session_state.revised_report_docx = report_buffer.getvalue()
+                st.session_state.revised_report_patient = int(report_patient)
+            except Exception:
+                st.error("Report generation failed validation. Verify the entered date and the configured model; no partial report was exported.")
+    if "revised_report_docx" in st.session_state:
+        st.download_button("Download Word report", st.session_state.revised_report_docx,
+                           file_name=f"ColonoSense_Patient_{st.session_state.revised_report_patient}.docx",
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+
 # Initialize dark mode state
 if "dark_mode" not in st.session_state:
     st.session_state.dark_mode = True
@@ -461,7 +485,7 @@ if not st.session_state.messages:
         <div style="text-align: center;">
             <div style="font-size: 3rem; margin-bottom: 20px; color:{text_color};">🩺</div>
             <h1 style="font-size: 3.5rem !important; margin-bottom: 0px; font-weight:700;">ColonoSense</h1>
-            <p style="color: {subtext_color}; font-size: 1.1rem; margin-top: 10px; font-weight:300; max-width: 600px; margin-left: auto; margin-right: auto;">AI Clinical Decision Support for Ulcerative Colitis — Powered by RAG & STRIDE-II Guidelines</p>
+            <p style="color: {subtext_color}; font-size: 1.1rem; margin-top: 10px; font-weight:300; max-width: 600px; margin-left: auto; margin-right: auto;">AI Clinical Decision Support for Ulcerative Colitis — Powered by RAG & STRIDE-III Guidelines</p>
         </div>
         """, unsafe_allow_html=True)
         

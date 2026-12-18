@@ -46,7 +46,7 @@ $$ \text{Completeness} = \frac{\text{Filled Template Fields}}{\text{Total Requir
 ## 4. Recent Updates & Knowledge Base (April 2026)
 
 ### A. Dataset & Patient Migration
-- **New Data Source:** Migrated system-wide to `AI_UC_20260304(follow_up_20260211)_long.xlsx`.
+- **New Data Source:** Migrated system-wide to `UC_20260501(follow_up_20260211)_long.xlsx`.
 - **Default Patient:** Updated system default to **Patient 4** for focused clinical validation.
 
 ### B. Remission Logic Fix (Critical)

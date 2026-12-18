@@ -119,7 +119,11 @@ Preview: {full_text[:500]}...
             if file_path.endswith('.csv'):
                 dfs['Sheet1'] = pd.read_csv(file_path)
             else:
-                dfs = pd.read_excel(file_path, sheet_name=None)
+                from PineBioML.clinical import ClinicalDataset, DATASET
+                if os.path.basename(file_path) == DATASET.name:
+                    dfs = ClinicalDataset(file_path).anonymous_tables()
+                else:
+                    dfs = pd.read_excel(file_path, sheet_name=None)
                 
             documents = []
             all_ids = set()

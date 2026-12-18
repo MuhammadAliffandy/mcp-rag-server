@@ -28,7 +28,7 @@ IDENT_RE = re.compile(r"\b[A-Za-z]{3,}\w*\d{3,}\b")  # Accession codes
 PATIENT_ID_RE = re.compile(r"\b(?:id|patient|idx)\s*[:#]?\s*(\d+)\b", re.IGNORECASE)
 
 class RAGEngine:
-    def __init__(self, persist_directory: str = "./chroma_db"):
+    def __init__(self, persist_directory: str = "./chroma_db_20260501"):
         self.embeddings = get_embeddings()
         self.persist_directory = persist_directory
         self.vector_store = None
