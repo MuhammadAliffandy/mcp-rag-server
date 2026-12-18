@@ -185,3 +185,6 @@ tmp/
 !/internal_docs/Guidelines as RAG/
 /internal_docs/Guidelines as RAG/*
 !/internal_docs/Guidelines as RAG/Tier 1_GM_IOIBD_STRIDE-III_2026.pdf
+
+# Reviewed bibliographic metadata for report evidence
+!PineBioML/report/reviewed_references.json

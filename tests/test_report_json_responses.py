@@ -110,7 +110,7 @@ class SchemaTests(unittest.TestCase):
         model = FakeModel()
         self.assertEqual(request_model_output(model, 'JSON only', {}, [], 'Q1.1'), VALID)
         self.assertIn('quote_id, statement, citation, year', model.retry_prompt)
-        self.assertIn('required schema', model.retry_prompt)
+        self.assertIn('schema branch', model.retry_prompt)
 
     def test_expected_schema_does_not_accept_incomplete_evidence(self):
         class FakeModel:

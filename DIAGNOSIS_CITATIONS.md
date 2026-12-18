@@ -2,9 +2,9 @@
 
 ## What the DGX results establish
 
-The synthetic model check passed, while the real-PDF check failed first on trial/detail text and then on a citation/year conflict. This establishes that a syntactically valid response is insufficient for this pipeline. The screenshots do not include the actual rejected citation strings, selected source IDs or years, so their exact mismatch cannot be determined from those screenshots alone.
+The synthetic model check passed, while the real-PDF check failed first on trial/detail text and then on a citation/year conflict. This establishes that a syntactically valid response is insufficient for this pipeline. The subsequent diagnostic screenshot exposed the exact rejected fields: `N Engl J Med 2023;388:2444–55.` with year 2023, and `Journal of Crohn's and Colitis, 2024, 18, 1976–1986.` with year 2024. These are journal/volume/page citations rather than the required society/author/trial form. The second citation also triggered an erroneous year conflict because its page numbers were parsed as years.
 
-## Confirmed design gaps
+## Design gaps in the earlier implementation
 
 1. The model writes overlapping bibliographic information in separate fields: a quote ID, a citation string that may contain a year/trial name, and a separate year. Schema validity does not ensure these values refer to the same publication. Source-specific year enums narrow the choices but do not make metadata authoritative.
 2. `source_years()` collects all years found in the first two PDF pages and retrieved page. Those can include print publication, online publication, trial dates and cited references. Presence in that set does not identify the publication year.
@@ -22,7 +22,7 @@ The local Q1.1 audit found these concrete contaminations of year candidates:
 
 Thus even a model obeying the current schema can pick a non-publication year. A 2026 date is not globally invalid: STRIDE-III itself is a 2026 publication. Removing every download-year value without verifying publication metadata would introduce another error.
 
-The local raw audit is `eval_results/diagnostics/local_source_audit.json`. A separate regression reproduces both screenshot error classes using an explicitly labelled simulated response with a trial shorthand and a conflicting citation-year string. This reproduces the validator behavior, not the unseen DGX output. The actual remote rejected strings still require capture.
+The local raw audit is `eval_results/diagnostics/local_source_audit.json`. A separate regression reproduces both screenshot error classes using an explicitly labelled simulated response with a trial shorthand and a conflicting citation-year string. This reproduces the validator behavior, not the unseen DGX output. The later diagnostic screenshot supplies two concrete rejected citation strings; these are now regression cases. The full remote JSON is still needed to assert the result of all original evidence entries and attempts.
 
 ## Diagnostic capture, rather than another parser relaxation
 
@@ -42,10 +42,24 @@ python diagnose_report_sources.py --replay /path/to/citations_TIMESTAMP.json
 
 The default output is a separate `_replayed.json` file. With no flags the tool performs a local source audit only and does not call a model.
 
-## Resolution to assess against the captured failure
+## Implemented resolution after diagnosis
 
-The durable design is a reviewed source-reference catalogue: source ID, title, issuing society/first author, publication year, study type and a trial name only when one actually exists. Each metadata value must retain its original-source provenance. The model should select an evidence/reference ID and write a supported statement; code should attach the corresponding bibliographic fields. Missing or conflicting metadata should be reported in preflight before patient report generation, not guessed or papered over by increasingly permissive citation parsing.
+`PineBioML/report/reviewed_references.json` now stores reviewed authority, publication year, named trial (when one exists), study kind and front-matter proof excerpts for the 35 unique source PDFs currently selected across all 18 questions. `source_references.py` checks those proof excerpts against each PDF before returning metadata. Journal issue/print year is used when shown; online-only publications use their online publication year. A source whose front matter no longer matches is rejected rather than falling back to model guesses.
 
-Before implementing that change, replay the captured DGX output to establish which source, citation segment and year conflict actually occurred. Then add that exact case as a regression and validate the reviewed metadata against the PDF. Source relevance and clinical entailment remain separate checks.
+For these sources the live model evidence schema requests only `quote_id` and `statement`. Python attaches the original quotation and the corresponding reviewed citation/year. Runtime code rejects attempts to override bibliographic fields. Historical captures remain independently checkable: their original citation/year values are validated, not silently replaced. The two journal-style references seen in the screenshot can be mapped to the correct reviewed author/trial form after exact source verification. Page ranges are not treated as competing publication years.
 
-No production citation validator is relaxed by the diagnostic-only change accompanying this document.
+Patient reports preflight the metadata for all 18 question retrievals before any model call. Missing references are listed together. A source labelled Tier 4 that is actually observational carries an explicit classification-review flag; no trial name is invented. This does not resolve source relevance or clinical recommendation quality, which still require review.
+
+Local verification matched all 35 records against actual PDF front matter and replayed the two screenshot-transcribed evidence values. These checks are not a replay of the unavailable full DGX trace and are not a live Ollama/clinical acceptance test.
+
+## Next DGX step: offline replay first
+
+```bash
+git pull --ff-only
+conda activate colonosense
+python -u diagnose_report_sources.py --replay-latest
+```
+
+This reads the last captured model diagnostic, writes a separate `_replayed.json`, and calls no model. Replay uses the exact quote candidates from the saved request instead of reranking them under a potentially different category. `capture_status` retains the historical outcome while `status` and `replay_status` describe validation under the current code.
+
+Only after the captured responses pass this check should live report generation be tried again. The clinical recommendations and evidence entailment remain unvalidated until reviewed on actual generated reports.

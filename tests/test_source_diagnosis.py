@@ -105,3 +105,23 @@ class DiagnosticTests(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class CapturedCandidateReplayTests(unittest.TestCase):
+    def test_replay_uses_original_wire_candidate_not_reranked_quote(self):
+        from diagnose_report_sources import catalogue_for_attempt
+        original = source()
+        exact_quote = 'This is the exact quote sent to the model, chosen from a later part of the page.'
+        original['text'] = 'Earlier unrelated text. '*120 + exact_quote
+        wire = dict(retrieved_passages=[dict(source_id=original['source_id'], quote_candidates=[dict(quote_id='S1Q1',text=exact_quote)])])
+        dossier = dict(category='Q1.1',passages=[original])
+        catalogue, origin = catalogue_for_attempt(dossier,dict(messages=[('human',json.dumps(wire))]))
+        self.assertEqual(origin, 'captured_request')
+        self.assertEqual(catalogue['S1Q1']['quote'], exact_quote)
+
+    def test_replay_rejects_fabricated_captured_quote(self):
+        from diagnose_report_sources import catalogue_for_attempt
+        original=source()
+        wire=dict(retrieved_passages=[dict(source_id=original['source_id'],quote_candidates=[dict(quote_id='S1Q1',text='This fabricated quote never occurred in the saved PDF page.')])])
+        with self.assertRaisesRegex(ValueError,'not in the saved source'):
+            catalogue_for_attempt(dict(category='Q1.1',passages=[original]),dict(messages=[('human',json.dumps(wire))]))

@@ -67,7 +67,7 @@ class RevisionTests(unittest.TestCase):
             def invoke(self,messages):
                 payload=json.loads(messages[-1][1])
                 return SimpleNamespace(content=json.dumps(dict(answer=payload['computed_answer'] or 'Guideline-dependent answer.',rationale='A supported explanation.',flags=[],evidence=[dict(source_id=passage['source_id'],quote=passage['text'],statement='Synthetic statement.',citation='Test Society, 2026',year=2026)])))
-        report=generate_report(1,'2024-04-25',llm=FakeModel(),dataset=self.data,retriever=lambda _:[passage])
+        report=generate_report(1,'2024-04-25',llm=FakeModel(),dataset=self.data,retriever=lambda _:[passage],require_reviewed=False)
         self.assertEqual(report['blocks']['Q2.2']['answer'],'No.')
         buffer=BytesIO();export_docx(report,buffer);buffer.seek(0)
         paragraphs=[p.text for p in Document(buffer).paragraphs]

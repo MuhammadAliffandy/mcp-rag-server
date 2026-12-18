@@ -38,9 +38,8 @@ def diagnose_source_corpus(llm, progress=None, retriever=retrieve):
         llm,
         'This is a citation-provenance software test, not a clinical assessment. '
         'Copy computed_answer. Select one quote_id per source and briefly describe what its quote says. '
-        'Use its society for tier 1/2 or its first author for tier 3/4; include trial name for tier 4. '
-        'Separate author and trial by commas. A joint guideline may name its actual joint organisations. '
-        'Return the source publication year in year; Python adds it to citation if omitted. '
+        'For reviewed sources return only quote_id and statement; Python supplies the bibliographic metadata. '
+        'Follow required_evidence_fields for legacy test sources. '
         'Do not combine different sources and do not give patient-specific recommendations. '
         'Keep rationale short and flags empty.',
         dict(computed_answer='This is a source-provenance software check only.'),

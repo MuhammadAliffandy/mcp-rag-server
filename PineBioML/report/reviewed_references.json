@@ -1,0 +1,282 @@
+{
+  "Tier 4_UC_14_Mirikizumab as Induction and Maintenance Therapy for Ulcerative Colitis.pdf": {
+    "authority": "D'Haens",
+    "year": 2023,
+    "trial": "LUCENT-1 and LUCENT-2",
+    "publication_proof": "N Engl J Med 2023;388:2444-55",
+    "authority_proof": "Geert D’Haens",
+    "study_kind": "named_trial"
+  },
+  "Tier 1_GM_ECCO_2_ECCO-ESGAR-ESP-IBUS Guideline on Diagnostics and Monitoring of Patients with Inflammatory Bowel Disease- Part 2.pdf": {
+    "authority": "ECCO-ESGAR-ESP-IBUS",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025, 19(7), jjaf107",
+    "authority_proof": "ECCO-ESGAR-ESP-IBUS",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 3_Other_4_Efficacy of Fecal Microbiota Transplantation in the Treatment of Active Ulcerative Colitis- A Systematic Review and Meta-Analysis of Double-Blind Randomized Controlled Trials .pdf": {
+    "authority": "El Hage Chehade",
+    "year": 2023,
+    "trial": null,
+    "publication_proof": "Inflammatory Bowel Diseases, 2023, 29, 808–817",
+    "authority_proof": "El Hage Chehade",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 4_ASUC_4_Early intestinal ultrasound in severe ulcerative colitis identifies patients at increased risk of 1-year treatment failure and colectomy.pdf": {
+    "authority": "Ilvemark",
+    "year": 2024,
+    "trial": null,
+    "publication_proof": "Journal of Crohn's and Colitis, 2024, 18, 1976–1986",
+    "authority_proof": "Ilvemark",
+    "study_kind": "observational_cohort"
+  },
+  "Tier 1_GM_IOIBD_STRIDE-III_2026.pdf": {
+    "authority": "IOIBD",
+    "year": 2026,
+    "trial": null,
+    "publication_proof": "Published online October 19, 2026",
+    "authority_proof": "International Organization",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 4_CD_1_Maintenance infliximab for Crohn's disease- the ACCENT I randomised trial.pdf": {
+    "authority": "Hanauer",
+    "year": 2002,
+    "trial": "ACCENT I",
+    "publication_proof": "Lancet2002;359:1541–49",
+    "authority_proof": "Hanauer",
+    "study_kind": "named_trial"
+  },
+  "Tier 1_GM_BSG_1_guidelines on inflammatory bowel disease in adults- 2025.pdf": {
+    "authority": "BSG",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "Gut 2025;74:s1–s101",
+    "authority_proof": "British Society of Gastroenterology",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 2_Other_APAGE_1_consensus statements on histopathological evaluation of inflammatory bowel diseases.pdf": {
+    "authority": "APAGE",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025, Vol. 18: 1–20",
+    "authority_proof": "APAGE",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 3_Safe_2_Prognostic Factors for Advanced Colorectal Neoplasia in Inflammatory Bowel Disease- Systematic Review and Meta-analysis.pdf": {
+    "authority": "Wijnands",
+    "year": 2021,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2021;160:1584–1598",
+    "authority_proof": "Wijnands",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 2_GM_APAGE_2_Best practices on immunomodulators and biologic agents for ulcerative colitis and Crohn’s disease in Asia.pdf": {
+    "authority": "APAGE",
+    "year": 2019,
+    "trial": null,
+    "publication_proof": "2019;17(3):285-310",
+    "authority_proof": "APAGE",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_AGA_4_Clinical Practice Guideline on the Role of Biomarkers for the Management of Ulcerative Colitis.pdf": {
+    "authority": "AGA",
+    "year": 2023,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2023;164:344–372",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_AGA_6_Clinical Practice Guideline on the Role of Biomarkers for the Management of Crohn’s Disease.pdf": {
+    "authority": "AGA",
+    "year": 2023,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2023;165:1367–1399",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_IOIBD_1_STRIDE-II- An Update on the Selecting Therapeutic Targets in Inflammatory Bowel Disease (STRIDE) - Determining Therapeutic Goals for Treat-to-Target strategies in IBD.pdf": {
+    "authority": "IOIBD",
+    "year": 2021,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2021;160:1570–1583",
+    "authority_proof": "International Organization",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_ACG_2_Clinical Guideline Update Ulcerative Colitis in Adults.pdf": {
+    "authority": "ACG",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025;120:1187–1224",
+    "authority_proof": "ACG",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 4_UC_18_Guselkumab plus golimumab combination therapy versus guselkumab or golimumab monotherapy in patients with ulcerative colitis (VEGA)- a randomised, double-blind, controlled, phase 2, proof-of-concept trial.pdf": {
+    "authority": "Feagan",
+    "year": 2023,
+    "trial": "VEGA",
+    "publication_proof": "2023; 8: 307–20",
+    "authority_proof": "Feagan",
+    "study_kind": "named_trial"
+  },
+  "Tier 3_Med_2_Network Meta‐Analysis- Efficacy of Biological Therapies and Small Molecules as Maintenance Therapy in Ulcerative Colitis.pdf": {
+    "authority": "Barberio",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "Alimentary Pharmacology & Therapeutics, 2025; 62:4–21",
+    "authority_proof": "Barberio",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_IM_AGA_3_Clinical Practice Update on Endoscopic Surveillance and Management of Colorectal Dysplasia in Inflammatory Bowel Diseases- Expert Review.pdf": {
+    "authority": "AGA",
+    "year": 2021,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2021;161:1043–1051",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_IM_BSG_1_guidelines on colorectal surveillance in inflammatory bowel disease .pdf": {
+    "authority": "BSG",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "Gut 2025;0:1–34",
+    "authority_proof": "British Society of Gastroenterology",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_ECCO_1_ECCO-ESGAR-ESP-IBUS Guideline on Diagnostics and Monitoring of Patients with Inflammatory Bowel Disease- Part 1.pdf": {
+    "authority": "ECCO-ESGAR-ESP-IBUS",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025, 19(7), jjaf106",
+    "authority_proof": "ECCO-ESGAR-ESP-IBUS",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_IM_ECCO_1_Guidelines on Inflammatory Bowel Disease and Malignancies.pdf": {
+    "authority": "ECCO",
+    "year": 2023,
+    "trial": null,
+    "publication_proof": "2023, 17, 827–854",
+    "authority_proof": "ECCO",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_IM_AGA_1_Clinical Practice Update on Noncolorectal Cancer Screening and Vaccinations in Patients With Inflammatory Bowel Disease.pdf": {
+    "authority": "AGA",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025;23:695–706",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_IM_ACG_1_Clinical Guideline Update Preventive Care in Inflammatory Bowel Disease.pdf": {
+    "authority": "ACG",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025;120:1447–1473",
+    "authority_proof": "ACG",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 3_Mon_2_Meta-analysis The efficacy of therapeutic drug monitoring of anti-TNF-therapy in inflammatory bowel disease.pdf": {
+    "authority": "Sethi",
+    "year": 2023,
+    "trial": null,
+    "publication_proof": "Aliment Pharmacol Ther. 2023;57:1362–1374",
+    "authority_proof": "Sethi",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_ECCO_3_Guidelines on Therapeutics in Crohn’s Disease- Medical Treatment .pdf": {
+    "authority": "ECCO",
+    "year": 2024,
+    "trial": null,
+    "publication_proof": "2024, 18, 1531–1555",
+    "authority_proof": "ECCO",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_ACG_1_Clinical Guideline Management of Crohn's Disease in Adults.pdf": {
+    "authority": "ACG",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025;120:1225–1264",
+    "authority_proof": "ACG",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_Other_ECCO_1_Guidelines on Extraintestinal Manifestations in Inflammatory Bowel Disease.pdf": {
+    "authority": "ECCO",
+    "year": 2024,
+    "trial": null,
+    "publication_proof": "2024, 18, 1–37",
+    "authority_proof": "ECCO",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_GM_AGA_2_Clinical Practice Guidelines on the Management of Mild-to-Moderate Ulcerative Colitis.pdf": {
+    "authority": "AGA",
+    "year": 2019,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2019;156:748–764",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_IM_ECCO_2_Guidelines on the Prevention, Diagnosis, and Management of Infections in Inflammatory Bowel Disease.pdf": {
+    "authority": "ECCO",
+    "year": 2021,
+    "trial": null,
+    "publication_proof": "Journal of Crohn's and Colitis, 2021, 879–913",
+    "authority_proof": "ECCO",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_Preg_ECCO_1_Guidelines on Sexuality, Fertility, Pregnancy, and Lactation.pdf": {
+    "authority": "ECCO",
+    "year": 2023,
+    "trial": null,
+    "publication_proof": "2023, 17, 1–27",
+    "authority_proof": "ECCO",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_Nu_ECCO_1_consensus on dietary management of inflammatory bowel disease.pdf": {
+    "authority": "ECCO",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025, 19(9), jjaf122",
+    "authority_proof": "ECCO",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 3_Prev_2_Systematic review with meta-analysis dietary intake in adults with inflammatory bowel disease.pdf": {
+    "authority": "Lambert",
+    "year": 2021,
+    "trial": null,
+    "publication_proof": "Aliment Pharmacol Ther. 2021;54:742–754",
+    "authority_proof": "Lambert",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_Nu_AGA_1_Clinical Practice Update on Diet and Nutritional Therapies in Patients With Inflammatory Bowel Disease- Expert Review.pdf": {
+    "authority": "AGA",
+    "year": 2024,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2024;166:521–532",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 3_Prev_1_Systematic review with meta-analysis environmental and dietary differences of inflammatory bowel disease in Eastern and Western populations.pdf": {
+    "authority": "Zhao",
+    "year": 2022,
+    "trial": null,
+    "publication_proof": "Aliment Pharmacol Ther. 2022;55:266–276",
+    "authority_proof": "Zhao",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_Preg_AGA_1_Global Consensus Statement on the Management of Pregnancy in Inflammatory Bowel Disease.pdf": {
+    "authority": "AGA",
+    "year": 2025,
+    "trial": null,
+    "publication_proof": "2025;23:S1–S60",
+    "authority_proof": "American Gastroenterological Association",
+    "study_kind": "guideline_or_review"
+  },
+  "Tier 1_Preg_AGA_2_Inflammatory Bowel Disease in Pregnancy Clinical Care Pathway- A Report From the American Gastroenterological Association IBD Parenthood Project Working Group.pdf": {
+    "authority": "AGA",
+    "year": 2019,
+    "trial": null,
+    "publication_proof": "Gastroenterology 2019;156:1508–1524",
+    "authority_proof": "AGA",
+    "study_kind": "guideline_or_review"
+  }
+}
