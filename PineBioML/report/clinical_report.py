@@ -146,14 +146,14 @@ def fixed_answer(s,cat,previous):
 
 def validate_model_output(result,passages):
     if not isinstance(result, dict):raise ValueError('Model output must be an object')
-    if set(result)!={'answer','rationale','evidence','flags'}:raise ValueError('Expected exactly four model fields')
+    if set(result)!={'answer','rationale','evidence','flags'}:raise ValueError('Expected exactly four model fields: answer, rationale, evidence, flags')
     if not isinstance(result['answer'],str) or not isinstance(result['rationale'],str) or not isinstance(result['flags'],list) or not all(isinstance(f,str) for f in result['flags']):raise ValueError('Invalid model field types')
     if not result['answer'].strip():raise ValueError('Model answer cannot be empty')
     if not isinstance(result['evidence'],list):raise ValueError('Evidence must be a list')
     sources={p['source_id']:p for p in passages}; used=set()
     for e in result['evidence']:
         if not isinstance(e,dict):raise ValueError('Evidence entry must be an object')
-        if set(e)!={'source_id','quote','statement','citation','year'}:raise ValueError('Invalid evidence fields')
+        if set(e)!={'source_id','quote','statement','citation','year'}:raise ValueError('Invalid evidence fields; required: source_id, quote, statement, citation, year')
         if not all(isinstance(e[key],str) and e[key].strip() for key in ['source_id','quote','statement','citation']):raise ValueError('Evidence text fields must be nonempty strings')
         p=sources.get(e['source_id'])
         if not p or not isinstance(e['quote'],str) or len(e['quote'])<20 or ' '.join(e['quote'].split()) not in ' '.join(p['text'].split()):raise ValueError('Evidence quote is not in the retrieved passage')
@@ -192,14 +192,56 @@ def parse_model_json(content):
     return result
 
 
+
+def report_response_format(passages, computed_answer=None):
+    """Constrain field names, types and source IDs at model generation time."""
+    source_id = {'type': 'string'}
+    if passages:
+        source_id['enum'] = [p['source_id'] for p in passages]
+    evidence_item = {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'source_id': source_id,
+            'quote': {'type': 'string'},
+            'statement': {'type': 'string'},
+            'citation': {'type': 'string'},
+            'year': {'type': 'integer'},
+        },
+        'required': ['source_id', 'quote', 'statement', 'citation', 'year'],
+    }
+    answer = {'type': 'string'}
+    if computed_answer is not None:
+        answer['enum'] = [computed_answer]
+    schema = {
+        'type': 'object',
+        'additionalProperties': False,
+        'properties': {
+            'answer': answer,
+            'rationale': {'type': 'string'},
+            'evidence': {'type': 'array', 'items': evidence_item,
+                         'minItems': len(passages), 'maxItems': len(passages)},
+            'flags': {'type': 'array', 'items': {'type': 'string'}},
+        },
+        'required': ['answer', 'rationale', 'evidence', 'flags'],
+    }
+    return {'type': 'json_schema', 'json_schema': {
+        'name': 'colonosense_question', 'strict': True, 'schema': schema}}
+
+
 def request_model_output(llm, instructions, payload, passages, category, progress=None):
     """One correction attempt, with the original evidence validation preserved."""
     emit = progress or (lambda message: None)
+    response_format = report_response_format(passages, payload.get('computed_answer'))
+    # LangChain's ChatOpenAI forwards this schema to Ollama's compatible API.
+    model = llm.bind(response_format=response_format) if hasattr(llm, 'bind') else llm
+    instructions += ('\nREQUIRED JSON SCHEMA (use these exact property names, not headings or labels):\n'
+                     + json.dumps(response_format['json_schema']['schema'], ensure_ascii=False))
     correction = ''
     for attempt in range(1, 3):
         emit(f'{category}: model request {attempt}/2 started')
         started = time.monotonic()
-        response = llm.invoke([('system', instructions + correction),
+        response = model.invoke([('system', instructions + correction),
                                ('human', json.dumps(payload, ensure_ascii=False))])
         content = response.content
         metadata = getattr(response, 'response_metadata', {}) or {}
@@ -218,7 +260,13 @@ def request_model_output(llm, instructions, payload, passages, category, progres
             correction = ('\nYour previous response failed validation: ' + reason
                           + '. Return a complete JSON object only, with exactly answer, rationale, evidence and flags. '
                             'No introduction, reasoning tags or markdown fences. Keep wording and supporting quotes concise. '
-                            'Use the original supplied passages; do not invent or repair evidence.')
+                            'Every evidence object must contain exactly source_id, quote, statement, citation, year; '
+                            'year is an integer and flags is an array of strings. '
+                            'Use the original supplied passages; do not invent or repair evidence. '
+                            'Follow this structure; replace empty strings and the year 0 with verified source values: '
+                          + json.dumps(dict(answer=payload.get('computed_answer') or '', rationale='',
+                                            evidence=[dict(source_id=p['source_id'], quote='', statement='', citation='', year=0)
+                                                      for p in passages], flags=[]), ensure_ascii=False))
 
 
 def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retrieve,progress=None):
@@ -227,7 +275,7 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
     s=(dataset or ClinicalDataset()).summary(patient_id,entered_date)
     if llm is None:
         from PineBioML.model.llm_factory import get_llm
-        llm=get_llm(temperature=0,max_tokens=2500).bind(response_format={"type": "json_object"})
+        llm=get_llm(temperature=0,max_tokens=2500)
     blocks={}
     for cat,spec in QUESTIONS.items():
         fixed=fixed_answer(s,cat,blocks)

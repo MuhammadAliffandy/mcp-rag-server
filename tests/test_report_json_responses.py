@@ -66,3 +66,55 @@ class ResponseTests(unittest.TestCase):
                 return SimpleNamespace(content=json.dumps(invalid))
         with self.assertRaisesRegex(ModelOutputError, 'not in the retrieved passage'):
             request_model_output(FakeModel(), 'JSON only', {}, [], 'Q1.1')
+
+
+class SchemaTests(unittest.TestCase):
+    def test_schema_requires_nested_evidence_fields_and_disallows_extras(self):
+        from PineBioML.report.clinical_report import report_response_format
+        fmt = report_response_format([{'source_id': 'source:p2'}], 'No.')
+        self.assertEqual(fmt['type'], 'json_schema')
+        self.assertTrue(fmt['json_schema']['strict'])
+        schema = fmt['json_schema']['schema']
+        self.assertEqual(schema['required'], ['answer', 'rationale', 'evidence', 'flags'])
+        self.assertFalse(schema['additionalProperties'])
+        self.assertEqual(schema['properties']['answer']['enum'], ['No.'])
+        evidence = schema['properties']['evidence']
+        self.assertEqual((evidence['minItems'], evidence['maxItems']), (1, 1))
+        self.assertEqual(evidence['items']['required'], ['source_id', 'quote', 'statement', 'citation', 'year'])
+        self.assertFalse(evidence['items']['additionalProperties'])
+        self.assertEqual(evidence['items']['properties']['source_id']['enum'], ['source:p2'])
+
+    def test_schema_bound_to_model_and_present_in_prompt(self):
+        class FakeModel:
+            bindings = None
+            def bind(self, **kwargs):
+                self.bindings = kwargs
+                return self
+            def invoke(self, messages):
+                self.messages = messages
+                return SimpleNamespace(content=json.dumps(VALID))
+        model = FakeModel()
+        self.assertEqual(request_model_output(model, 'JSON only', {}, [], 'Q1.1'), VALID)
+        self.assertEqual(model.bindings['response_format']['type'], 'json_schema')
+        self.assertIn('additionalProperties', model.messages[0][1])
+
+    def test_retry_has_explicit_evidence_structure(self):
+        class FakeModel:
+            calls = 0
+            def invoke(self, messages):
+                self.calls += 1
+                if self.calls == 1:
+                    return SimpleNamespace(content=json.dumps(dict(VALID, other_field='extra')))
+                self.retry_prompt = messages[0][1]
+                return SimpleNamespace(content=json.dumps(VALID))
+        model = FakeModel()
+        self.assertEqual(request_model_output(model, 'JSON only', {}, [], 'Q1.1'), VALID)
+        self.assertIn('source_id, quote, statement, citation, year', model.retry_prompt)
+        self.assertIn('"answer": ""', model.retry_prompt)
+
+    def test_expected_schema_does_not_accept_incomplete_evidence(self):
+        class FakeModel:
+            def invoke(self, messages):
+                return SimpleNamespace(content=json.dumps(dict(VALID, evidence=[dict(source_id='known', statement='unsupported')])) )
+        with self.assertRaisesRegex(ModelOutputError, 'required: source_id, quote, statement, citation, year'):
+            request_model_output(FakeModel(), 'JSON only', {}, [], 'Q1.1')
