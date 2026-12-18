@@ -55,7 +55,7 @@ class ReviewedReferenceTests(unittest.TestCase):
 
     def test_model_schema_does_not_request_bibliographic_fields(self):
         p = sample_source('Tier 4_UC_14_')
-        item = report_response_format([p])['json_schema']['schema']['properties']['evidence']['items']
+        item = report_response_format([p])['json_schema']['schema']['properties']['evidence']['properties']['S1']
         self.assertEqual(item['required'], ['quote_id', 'statement'])
         self.assertEqual(set(item['properties']), {'quote_id', 'statement'})
 
@@ -143,7 +143,7 @@ class ReviewedReferenceTests(unittest.TestCase):
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
             model=ChatOpenAI(model='mock-model',api_key='test-placeholder',base_url='http://mock.invalid/v1',http_client=client,max_retries=0)
             result=request_model_output(model,'Contract test.',{},[sample_source('Tier 4_UC_14_')],'Q1.1')
-        item=captured[0]['response_format']['json_schema']['schema']['properties']['evidence']['items']
+        item=captured[0]['response_format']['json_schema']['schema']['properties']['evidence']['properties']['S1']
         self.assertEqual(item['required'],['quote_id','statement'])
         self.assertEqual(result['evidence'][0]['year'],2023)
 

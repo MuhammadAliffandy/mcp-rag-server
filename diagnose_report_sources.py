@@ -14,6 +14,7 @@ from PineBioML.clinical import ROOT
 from PineBioML.report.clinical_report import (
     ModelOutputError, parse_model_json, quote_catalogue, resolve_evidence_selections,
     retrieve, source_years, validate_model_output,
+    evidence_source_slots,
 )
 from check_report_model import diagnose_source_corpus
 from PineBioML.report.source_references import reviewed_reference
@@ -110,8 +111,10 @@ def analyse_attempts(dossier):
         except ValueError as error:
             result.update(status='VALIDATION_FAILED', error=str(error))
         entries = raw.get('evidence', []) if isinstance(raw, dict) else []
-        for entry in entries if isinstance(entries, list) else []:
-            item = {}
+        pairs = entries.items() if isinstance(entries, dict) else [(None, e) for e in entries] if isinstance(entries, list) else []
+        owners = evidence_source_slots(catalogue)
+        for slot, entry in pairs:
+            item = dict(source_slot=slot) if slot is not None else {}
             if not isinstance(entry, dict):
                 item.update(status='MALFORMED_ENTRY', entry_type=type(entry).__name__)
                 result['evidence'].append(item)
@@ -123,6 +126,8 @@ def analyse_attempts(dossier):
                 passage = by_id.get(evidence.get('source_id'))
                 if passage is None:
                     raise ValueError('Unknown source')
+                if slot is not None and owners.get(slot) != evidence['source_id']:
+                    raise ValueError('Evidence source slot contains another source quotation')
                 item.update(source=passage.get('source'), page=passage.get('page'),
                             source_id=passage['source_id'], candidate_years=source_years(passage))
                 checked = validate_model_output(single, [passage])
@@ -210,11 +215,13 @@ def print_summary(dossier, path):
     print(f'Diagnostic file: {path}', flush=True)
     for attempt in dossier.get('analysis', []):
         print(f'Attempt {attempt["attempt"]}: {attempt["status"]}', flush=True)
+        if attempt.get('error'):
+            print('Validation: ' + attempt['error'], flush=True)
         for evidence in attempt['evidence']:
             if evidence['status'] != 'PASS':
                 # JSON-escape model text to avoid terminal control sequences.
                 print(json.dumps({key: evidence.get(key) for key in
-                                  ['source', 'page', 'quote_id', 'citation', 'year', 'candidate_years', 'error']},
+                                  ['source_slot', 'source', 'page', 'quote_id', 'citation', 'year', 'candidate_years', 'error']},
                                  ensure_ascii=True), flush=True)
     print('This file contains source PDFs/model diagnostics, no patient workbook data. Do not commit it.', flush=True)
 

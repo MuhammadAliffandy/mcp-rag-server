@@ -63,3 +63,7 @@ python -u diagnose_report_sources.py --replay-latest
 This reads the last captured model diagnostic, writes a separate `_replayed.json`, and calls no model. Replay uses the exact quote candidates from the saved request instead of reranking them under a potentially different category. `capture_status` retains the historical outcome while `status` and `replay_status` describe validation under the current code.
 
 Only after the captured responses pass this check should live report generation be tried again. The clinical recommendations and evidence entailment remain unvalidated until reviewed on actual generated reports.
+
+## Q1.2 source-coverage failure
+
+The later DGX run completed Q1.1 and failed the exact-once coverage check in Q1.2. An array with N entries does not guarantee N distinct sources; the screenshot alone does not expose which source was repeated or omitted. Reviewed-source output is now keyed by required source slots. Each slot owns its quote-ID enum and cannot select another source's quote. The canonical report format remains an array after strict slot validation. Regression tests cover missing slots, duplicate selections, cross-source IDs, duplicate JSON keys, retry diagnostics and the real LangChain request serializer with a mock HTTP endpoint. These tests do not establish live Ollama success or clinical entailment.
