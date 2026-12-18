@@ -214,3 +214,85 @@ class LangChainTransportTest(unittest.TestCase):
         props = captured[0]['response_format']['json_schema']['schema']['properties']['evidence']['items']['properties']
         self.assertEqual(props['quote_id']['enum'], ['S1Q1'])
         self.assertEqual(result['evidence'][0]['quote'], QuoteSelectionTests.passage()['text'])
+
+
+class SourceYearCorrelationTests(unittest.TestCase):
+    def test_multiple_sources_have_separate_quote_and_year_branches(self):
+        from PineBioML.report.clinical_report import report_response_format
+        one = dict(source_id='one', text='First sufficient supporting quotation.', bibliography='Society One 2020')
+        two = dict(source_id='two', text='Second sufficient supporting quotation.', bibliography='Society Two 2026')
+        items = report_response_format([one, two])['json_schema']['schema']['properties']['evidence']['items']
+        branches = items['anyOf']
+        self.assertEqual(branches[0]['properties']['quote_id']['enum'], ['S1Q1'])
+        self.assertEqual(branches[0]['properties']['year']['enum'], [2020])
+        self.assertEqual(branches[1]['properties']['quote_id']['enum'], ['S2Q1'])
+        self.assertEqual(branches[1]['properties']['year']['enum'], [2026])
+
+    def test_year_from_other_source_rejected_and_retry_can_correct(self):
+        one = dict(source_id='one', text='First sufficient supporting quotation.', bibliography='Society One 2020', source='one.pdf')
+        two = dict(source_id='two', text='Second sufficient supporting quotation.', bibliography='Society Two 2026', source='two.pdf')
+        class FakeModel:
+            calls = 0
+            def invoke(self, messages):
+                self.calls += 1
+                self.last_input = json.loads(messages[-1][1])
+                first_year = 2026 if self.calls == 1 else 2020
+                first_cite = 'Society One, ' + str(first_year)
+                evidence = [dict(quote_id='S1Q1', statement='Supported statement.', citation=first_cite, year=first_year),
+                            dict(quote_id='S2Q1', statement='Supported statement.', citation='Society Two, 2026', year=2026)]
+                return SimpleNamespace(content=json.dumps(dict(VALID, evidence=evidence)))
+        model = FakeModel(); logs = []
+        output = request_model_output(model, 'JSON only.', {}, [one, two], 'Q1.1', logs.append)
+        self.assertEqual(model.calls, 2)
+        self.assertEqual(output['evidence'][0]['year'], 2020)
+        self.assertTrue(any('source 1; allowed source years: 2020' in line for line in logs))
+        self.assertEqual(model.last_input['retrieved_passages'][0]['source_year_candidates'], [2020])
+
+    def test_year_boolean_and_partial_year_rejected(self):
+        from PineBioML.report.clinical_report import validate_model_output
+        source = dict(source_id='known', text='A sufficiently long supporting quotation.', bibliography='Society 2026', source='test.pdf')
+        for year in [True, 20, 202, 2025]:
+            with self.subTest(year=year):
+                evidence = dict(source_id='known', quote=source['text'], statement='Supported statement.', citation=f'Society, {year}', year=year)
+                with self.assertRaisesRegex(ValueError, 'Unverified citation year'):
+                    validate_model_output(dict(VALID, evidence=[evidence]), [source])
+
+
+class ModelDiagnosticTests(unittest.TestCase):
+    def test_diagnostic_uses_synthetic_sources_and_checks_both_years(self):
+        from check_report_model import diagnose_report_model
+        class FakeModel:
+            def invoke(self, messages):
+                self.payload = json.loads(messages[-1][1])
+                result = dict(answer=self.payload['computed_answer'], rationale='Software test.', flags=[], evidence=[
+                    dict(quote_id='S1Q1', statement='Synthetic test data.', citation='Synthetic Society A, 2020', year=2020),
+                    dict(quote_id='S2Q1', statement='Synthetic test data.', citation='Synthetic Society B, 2026', year=2026)])
+                return SimpleNamespace(content=json.dumps(result))
+        model = FakeModel()
+        result = diagnose_report_model(model)
+        self.assertEqual([e['year'] for e in result['evidence']], [2020, 2026])
+        self.assertNotIn('patient_summary', model.payload)
+
+    def test_two_source_schema_is_forwarded_by_real_client(self):
+        try:
+            import httpx
+            from langchain_openai import ChatOpenAI
+        except ImportError:
+            self.skipTest('Optional LangChain transport dependencies are not installed')
+        from check_report_model import diagnose_report_model
+        captured = []
+        def handler(request):
+            payload = json.loads(request.content); captured.append(payload)
+            inputs = json.loads(payload['messages'][-1]['content'])
+            result = dict(answer=inputs['computed_answer'], rationale='Synthetic software check.', flags=[], evidence=[
+                dict(quote_id='S1Q1', statement='Synthetic test data.', citation='Synthetic Society A, 2020', year=2020),
+                dict(quote_id='S2Q1', statement='Synthetic test data.', citation='Synthetic Society B, 2026', year=2026)])
+            return httpx.Response(200, json={'id': 'mock', 'object': 'chat.completion', 'created': 0,
+                'model': 'mock-model', 'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': json.dumps(result)}, 'finish_reason': 'stop'}]})
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            model = ChatOpenAI(model='mock-model', api_key='test-placeholder', base_url='http://mock.invalid/v1', http_client=client, max_retries=0)
+            diagnose_report_model(model)
+        schema = captured[0]['response_format']['json_schema']['schema']
+        branches = schema['properties']['evidence']['items']['anyOf']
+        self.assertEqual(branches[0]['properties']['year']['enum'], [2020])
+        self.assertEqual(branches[1]['properties']['year']['enum'], [2026])

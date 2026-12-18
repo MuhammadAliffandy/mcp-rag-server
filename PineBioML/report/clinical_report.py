@@ -144,6 +144,13 @@ def fixed_answer(s,cat,previous):
     return None
 
 
+
+def source_years(passage):
+    """Years present in this source only; candidates, not verified publication metadata."""
+    text = passage.get('bibliography', '') + '\n' + passage.get('text', '')
+    return sorted({int(y) for y in re.findall(r'\b(?:18|19|20)\d{2}\b', text)})
+
+
 def validate_model_output(result,passages):
     if not isinstance(result, dict):raise ValueError('Model output must be an object')
     if set(result)!={'answer','rationale','evidence','flags'}:raise ValueError('Expected exactly four model fields: answer, rationale, evidence, flags')
@@ -157,7 +164,10 @@ def validate_model_output(result,passages):
         if not all(isinstance(e[key],str) and e[key].strip() for key in ['source_id','quote','statement','citation']):raise ValueError('Evidence text fields must be nonempty strings')
         p=sources.get(e['source_id'])
         if not p or not isinstance(e['quote'],str) or len(e['quote'])<20 or ' '.join(e['quote'].split()) not in ' '.join(p['text'].split()):raise ValueError('Evidence quote is not in the retrieved passage')
-        if not isinstance(e['year'],int) or str(e['year']) not in p['bibliography']+p['text']:raise ValueError('Unverified citation year')
+        if type(e['year']) is not int or e['year'] not in source_years(p):
+            source_number = list(sources).index(e['source_id']) + 1
+            candidates = ', '.join(str(y) for y in source_years(p)) or 'none'
+            raise ValueError(f'Unverified citation year for source {source_number}; allowed source years: {candidates}')
         if not isinstance(e['citation'],str) or '/' in e['citation'] or str(e['year']) not in e['citation']:raise ValueError('Invalid citation')
         authority=e['citation'].split(',')[0].strip().casefold()
         if not authority or authority not in (p['bibliography']+p['source']+p['text']).casefold():raise ValueError('Citation authority not present in source')
@@ -215,24 +225,29 @@ def quote_catalogue(passages, category):
 def report_response_format(passages, computed_answer=None, category=''):
     """The model selects quote IDs; Python supplies source IDs and exact quotations."""
     choices = quote_catalogue(passages, category)
-    quote_id = {'type': 'string', 'minLength': 1}
-    if choices:
-        quote_id['enum'] = list(choices)
-    years = sorted({int(year) for p in passages
-                    for year in re.findall(r'\b(?:18|19|20)\d{2}\b', p.get('bibliography', '') + '\n' + p.get('text', ''))})
-    year_type = {'type': 'integer'}
-    if years:
-        year_type['enum'] = years
-    evidence_item = {
-        'type': 'object', 'additionalProperties': False,
-        'properties': {
-            'quote_id': quote_id,
-            'statement': {'type': 'string', 'minLength': 1},
-            'citation': {'type': 'string', 'minLength': 1},
-            'year': year_type,
-        },
-        'required': ['quote_id', 'statement', 'citation', 'year'],
-    }
+    def evidence_variant(quote_ids, years):
+        id_type = {'type': 'string', 'minLength': 1}
+        if quote_ids:
+            id_type['enum'] = quote_ids
+        year_type = {'type': 'integer'}
+        if years:
+            year_type['enum'] = years
+        return {
+            'type': 'object', 'additionalProperties': False,
+            'properties': {
+                'quote_id': id_type,
+                'statement': {'type': 'string', 'minLength': 1},
+                'citation': {'type': 'string', 'minLength': 1},
+                'year': year_type,
+            },
+            'required': ['quote_id', 'statement', 'citation', 'year'],
+        }
+    # Keep quote IDs and year candidates in the same source-specific branch.
+    variants = [evidence_variant(
+        [key for key, choice in choices.items() if choice['source_id'] == passage['source_id']],
+        source_years(passage)) for passage in passages]
+    evidence_item = (variants[0] if len(variants) == 1 else {'anyOf': variants}
+                     if variants else evidence_variant([], []))
     answer = {'type': 'string', 'minLength': 1}
     if computed_answer is not None:
         answer['enum'] = [computed_answer]
@@ -280,6 +295,7 @@ def request_model_output(llm, instructions, payload, passages, category, progres
     wire_payload = dict(payload)
     wire_payload['retrieved_passages'] = [
         {**{key: value for key, value in p.items() if key != 'text'},
+         'source_year_candidates': source_years(p),
          'quote_candidates': [{'quote_id': key, 'text': choice['quote']}
                               for key, choice in catalogue.items() if choice['source_id'] == p['source_id']]}
         for p in passages]
@@ -287,7 +303,9 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                      'Each evidence entry contains ONLY quote_id, statement, citation, year. '
                      'Select one supplied quote_id per retrieved source. Do not write source_id or quote; '
                      'Python inserts them from the selected ID. Never invent an ID or select a passage '
-                     'that does not support the statement. Derive citation and publication year from its bibliography.')
+                     'that does not support the statement. Each quote ID belongs to one source: use only THAT source’s '
+                     'source_year_candidates, never a year from another source. Candidates may include reference years; '
+                     'choose the actual publication year from that source’s bibliography. Include that year in the citation.')
     # LangChain's ChatOpenAI forwards this schema to Ollama's compatible API.
     model = llm.bind(response_format=response_format) if hasattr(llm, 'bind') else llm
     instructions += ('\nREQUIRED JSON SCHEMA (use these exact property names, not headings or labels):\n'
@@ -318,7 +336,8 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                             'Each evidence entry must contain only quote_id, statement, citation, year. '
                             'Choose an existing quote_id from quote_candidates, one per source. '
                             'Do not copy quotation text. statement and citation must be nonempty strings; '
-                            'year must be the publication year as an integer, verified against the bibliography. '
+                            'year must be the selected quote source publication year as an integer, not another source year. '
+                            'Check source_year_candidates and the bibliography of that exact source. '
                             'No extra properties or markdown. Follow the required schema.')
 
 
