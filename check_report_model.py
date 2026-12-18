@@ -1,5 +1,6 @@
-"""Check the configured model's citation schema with synthetic sources, no patient data."""
-from PineBioML.report.clinical_report import request_model_output, ModelOutputError
+"""Check citation generation with synthetic or real PDF sources, without patient data."""
+import argparse
+from PineBioML.report.clinical_report import request_model_output, ModelOutputError, retrieve
 
 
 def diagnose_report_model(llm, progress=None):
@@ -26,12 +27,40 @@ def diagnose_report_model(llm, progress=None):
     return result
 
 
+def diagnose_source_corpus(llm, progress=None, retriever=retrieve):
+    emit = progress or (lambda message: None)
+    emit('Retrieving Q1.1 source PDFs; no patient workbook is loaded')
+    passages = retriever('Q1.1')
+    if not passages:
+        raise ModelOutputError('No guideline passages found for the real-source diagnostic')
+    emit(f'{len(passages)} source PDF passages selected')
+    return request_model_output(
+        llm,
+        'This is a citation-provenance software test, not a clinical assessment. '
+        'Copy computed_answer. Select one quote_id per source and briefly describe what its quote says. '
+        'Use its society for tier 1/2 or its first author for tier 3/4; include trial name for tier 4. '
+        'Separate author and trial by commas. A joint guideline may name its actual joint organisations. '
+        'Return the source publication year in year; Python adds it to citation if omitted. '
+        'Do not combine different sources and do not give patient-specific recommendations. '
+        'Keep rationale short and flags empty.',
+        dict(computed_answer='This is a source-provenance software check only.'),
+        passages, 'SOURCE-CHECK', progress=emit)
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--real-sources', action='store_true',
+                        help='Test the actual Q1.1 guideline PDFs, without loading patient records')
+    args = parser.parse_args()
     from PineBioML.model.llm_factory import get_llm
-    print('Checking configured model with synthetic sources; no patient records are loaded.', flush=True)
+    print('Checking configured model; no patient records are loaded.', flush=True)
     try:
-        diagnose_report_model(get_llm(temperature=0, max_tokens=900),
-                              progress=lambda message: print(message, flush=True))
+        if args.real_sources:
+            diagnose_source_corpus(get_llm(temperature=0, max_tokens=2500),
+                                   progress=lambda message: print(message, flush=True))
+        else:
+            diagnose_report_model(get_llm(temperature=0, max_tokens=900),
+                                  progress=lambda message: print(message, flush=True))
     except ModelOutputError as error:
         raise SystemExit(str(error))
     print('PASS: model returned valid source-specific citations. This does not validate clinical recommendations.')

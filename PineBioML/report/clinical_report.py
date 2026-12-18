@@ -6,6 +6,7 @@ from pathlib import Path
 import json
 import re
 import time
+import unicodedata
 
 from PineBioML.clinical import ClinicalDataset, ROOT
 
@@ -151,12 +152,56 @@ def source_years(passage):
     return sorted({int(y) for y in re.findall(r'\b(?:18|19|20)\d{2}\b', text)})
 
 
+def _citation_identity(text):
+    """Ignore PDF typography when matching an identity, never replace its words."""
+    text = unicodedata.normalize('NFKD', text).casefold()
+    return ''.join(char for char in text if char.isalnum())
+
+
+def format_source_citation(citation, year, passage):
+    """Verify identities against one source, then render its checked year in code."""
+    if not isinstance(citation, str) or not citation.strip():
+        raise ValueError('Citation is empty')
+    if type(year) is not int or year not in source_years(passage):
+        raise ValueError('Unverified citation year')
+    citation = ' '.join(citation.strip().split())
+    if re.search(r'\[(?:X|exam|Society, Year|Author, Year)\]', citation, re.I):
+        raise ValueError('Citation contains an unfilled placeholder')
+    supplied_years = {int(y) for y in re.findall(r'(?<!\d)(?:18|19|20)\d{2}(?!\d)', citation)}
+    if supplied_years and supplied_years != {year}:
+        raise ValueError('Citation year conflicts with its verified year field')
+    body = re.sub(r'(?<!\d)' + str(year) + r'(?!\d)', '', citation)
+    body = body.strip(' ,.;:()[]')
+    parts = [part.strip(' ,.;:()[]') for part in body.split(',')]
+    parts = [part for part in parts if part]
+    if not parts:
+        raise ValueError('Citation authority is missing')
+    parts[0] = re.sub(r'\s+et\s+al\.?$', '', parts[0], flags=re.I).strip()
+    parts[0] = re.sub(r'^[A-Z]\.\s+', '', parts[0]).strip()
+    parts[0] = re.sub(r'\s+(?:guidelines?|recommendations?)$', '', parts[0], flags=re.I).strip()
+    source_text = '\n'.join(passage.get(k, '') for k in ['bibliography', 'source', 'text'])
+    identity = _citation_identity(parts[0])
+    if not identity or identity not in _citation_identity(source_text):
+        raise ValueError('Citation authority not present in source')
+    if '/' in parts[0]:
+        front_matter = passage.get('source', '') + '\n' + passage.get('bibliography', '')[:1800]
+        if identity not in _citation_identity(front_matter):
+            raise ValueError('Combined citation authorities are not one joint source')
+        parts[0] = re.sub(r'\s*/\s*', '-', parts[0])
+    for detail in parts[1:]:
+        if not _citation_identity(detail) or _citation_identity(detail) not in _citation_identity(source_text):
+            raise ValueError('Citation trial/detail not present in source')
+    return ', '.join(parts + [str(year)])
+
+
 def validate_model_output(result,passages):
     if not isinstance(result, dict):raise ValueError('Model output must be an object')
     if set(result)!={'answer','rationale','evidence','flags'}:raise ValueError('Expected exactly four model fields: answer, rationale, evidence, flags')
     if not isinstance(result['answer'],str) or not isinstance(result['rationale'],str) or not isinstance(result['flags'],list) or not all(isinstance(f,str) for f in result['flags']):raise ValueError('Invalid model field types')
     if not result['answer'].strip():raise ValueError('Model answer cannot be empty')
     if not isinstance(result['evidence'],list):raise ValueError('Evidence must be a list')
+    # Formatting must not mutate a saved report supplied to the evaluator.
+    result = {**result, 'evidence': [dict(e) if isinstance(e, dict) else e for e in result['evidence']]}
     sources={p['source_id']:p for p in passages}; used=set()
     for e in result['evidence']:
         if not isinstance(e,dict):raise ValueError('Evidence entry must be an object')
@@ -168,9 +213,7 @@ def validate_model_output(result,passages):
             source_number = list(sources).index(e['source_id']) + 1
             candidates = ', '.join(str(y) for y in source_years(p)) or 'none'
             raise ValueError(f'Unverified citation year for source {source_number}; allowed source years: {candidates}')
-        if not isinstance(e['citation'],str) or '/' in e['citation'] or str(e['year']) not in e['citation']:raise ValueError('Invalid citation')
-        authority=e['citation'].split(',')[0].strip().casefold()
-        if not authority or authority not in (p['bibliography']+p['source']+p['text']).casefold():raise ValueError('Citation authority not present in source')
+        e['citation'] = format_source_citation(e['citation'], e['year'], p)
         used.add(e['source_id'])
     if passages and (used!=set(sources) or len(result['evidence'])!=len(sources)):raise ValueError('Every retrieved source must be listed')
     text=' '.join([result['answer'],result['rationale'],*result['flags']]+[e['statement'] for e in result['evidence']])
@@ -305,7 +348,9 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                      'Python inserts them from the selected ID. Never invent an ID or select a passage '
                      'that does not support the statement. Each quote ID belongs to one source: use only THAT source’s '
                      'source_year_candidates, never a year from another source. Candidates may include reference years; '
-                     'choose the actual publication year from that source’s bibliography. Include that year in the citation.')
+                     'choose the actual publication year from that source’s bibliography. '
+                     'For citation give the source society/first author (plus trial for tier 4). '
+                     'Do not combine different sources. The renderer adds the verified year if it is omitted.')
     # LangChain's ChatOpenAI forwards this schema to Ollama's compatible API.
     model = llm.bind(response_format=response_format) if hasattr(llm, 'bind') else llm
     instructions += ('\nREQUIRED JSON SCHEMA (use these exact property names, not headings or labels):\n'
