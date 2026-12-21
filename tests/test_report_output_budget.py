@@ -31,14 +31,11 @@ class OutputBudgetTests(unittest.TestCase):
         model.fixed_context = 32768
         return model
 
-    def test_private_q44_switches_generation_mode_after_truncation(self):
+    def test_private_q44_keeps_generation_bounds_after_truncation(self):
         def handler(request):
             body = json.loads(request.content)
             self.requests.append(body)
-            if body['format'] != 'json':
-                return self.response(body, truncated=True)
-            value = dict(answer='Software test.', rationale='', evidence=complete_slots(), flags=[])
-            return httpx.Response(200, json=dict(message=dict(content=json.dumps(value)), done_reason='stop'))
+            return self.response(body, truncated=len(self.requests) == 1)
 
         def client(*args, **kwargs):
             return self.client_type(transport=httpx.MockTransport(handler))
@@ -50,34 +47,56 @@ class OutputBudgetTests(unittest.TestCase):
         self.assertEqual(len(result['evidence']), 4)
         self.assertEqual(len(self.requests), 2)
         first, retry = self.requests
-        self.assertNotIn('maxLength', json.dumps(first['format']))
-        self.assertEqual(first['format']['properties']['evidence']['required'], ['S1', 'S2', 'S3', 'S4'])
-        self.assertEqual(retry['format'], 'json')
+        first_fields = first['format']['properties']
+        retry_fields = retry['format']['properties']
+        self.assertLess(retry_fields['rationale']['maxLength'], first_fields['rationale']['maxLength'])
+        self.assertLess(retry_fields['evidence']['properties']['S1']['properties']['statement']['maxLength'],
+                        first_fields['evidence']['properties']['S1']['properties']['statement']['maxLength'])
         for request in self.requests:
+            fields = request['format']['properties']
+            self.assertEqual(fields['answer']['maxLength'], 1600)
+            self.assertEqual(fields['evidence']['required'], ['S1', 'S2', 'S3', 'S4'])
+            self.assertEqual(fields['flags']['maxItems'], 8)
+            self.assertEqual(fields['flags']['items']['maxLength'], 120)
             self.assertEqual(request['options']['num_ctx'], 32768)
             self.assertEqual(request['options']['num_predict'], 4096)
             self.assertEqual(set(json.loads(request['messages'][1]['content'])['previous_answers']), {'Q2.2', 'Q2.3'})
 
-    def test_private_q44_json_retry_rejects_bad_slots_or_excessive_prose(self):
-        for error in ['length', 'slot']:
+    def test_private_q44_rejects_out_of_bounds_or_wrong_source_even_after_retry(self):
+        cases = [
+            ('answer', 'answer or rationale'),
+            ('rationale', 'answer or rationale'),
+            ('flag length', 'flags exceed'),
+            ('flag count', 'flags exceed'),
+            ('statement', 'exceeds 220'),
+            ('wrong source', 'different or unknown source'),
+        ]
+        for error, message in cases:
             with self.subTest(error=error):
                 value = dict(answer='Software test.', rationale='', evidence=complete_slots(), flags=[])
-                if error == 'length':
-                    value['evidence']['S2']['statement'] = 'a' * 601
+                if error == 'answer':
+                    value['answer'] = 'a' * 1601
+                elif error == 'rationale':
+                    value['rationale'] = 'a' * 401
+                elif error == 'flag length':
+                    value['flags'] = ['a' * 121]
+                elif error == 'flag count':
+                    value['flags'] = ['Software test.'] * 9
+                elif error == 'statement':
+                    value['evidence']['S2']['statement'] = 'a' * 321
                 else:
                     value['evidence']['S2']['quote_id'] = 'S1Q1'
 
                 def handler(request):
-                    body = json.loads(request.content)
-                    if body['format'] != 'json':
-                        return self.response(body, truncated=True)
+                    self.requests.append(json.loads(request.content))
                     return httpx.Response(200, json=dict(message=dict(content=json.dumps(value)), done_reason='stop'))
 
+                self.requests.clear()
                 with patch('PineBioML.model.ollama_report.httpx.Client', side_effect=lambda **kw:
                            self.client_type(transport=httpx.MockTransport(handler))), \
-                     patch.object(reports, 'save_truncated_output', return_value=Path('private_fixture.json')), \
-                     self.assertRaisesRegex(reports.ModelOutputError, 'exceeds 600|different or unknown source'):
+                     self.assertRaisesRegex(reports.ModelOutputError, message):
                     reports.request_model_output(self.verified_private(), 'Software test.', {}, four_sources(), 'Q4.4')
+                self.assertEqual(len(self.requests), 2)
 
     def response(self,body,truncated=False):
         schema=body['format'];shape=schema['properties']['evidence']

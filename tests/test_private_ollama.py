@@ -368,7 +368,7 @@ class PrivateRuntimeTests(unittest.TestCase):
             result=reports.generate_report(2,'2026-02-11',llm=model,dataset=dataset,retriever=lambda _:sources,checkpoint_path=path,resume=True)
             self.assertEqual({cat:result['blocks'][cat] for cat in prefix},prefix)
             previous_code = {**code,
-                             'PineBioML/report/clinical_report.py': '684aa2dd463c3a5f161af7800fd4b9ddb19f36c744c39a586032f9dc5c548b49',
+                             'PineBioML/report/clinical_report.py': 'fc2c7ea1279410c84ece8391e264826d5a39f4a3d216f8aead360b963fd5dc8b',
                              'PineBioML/model/ollama_report.py': hashlib.sha256((ROOT/'PineBioML/model/ollama_report.py').read_bytes()).hexdigest(),
                              'PineBioML/model/ollama_identity.py': old_private_code['PineBioML/model/ollama_identity.py']}
             previous_fingerprint = digest(dict(summary=dataset.summary(2, '2026-02-11'),
