@@ -35,26 +35,34 @@ class NativeOllamaReportModel:
             role={'human':'user','ai':'assistant'}.get(role,role)
             if role not in {'system','user','assistant'} or not isinstance(content,str):raise ValueError('Invalid native report message')
             wire.append(dict(role=role,content=content))
-        # Byte count is conservative for Llama's byte-level tokenizer. Include an
-        # allowance for the two-message chat template and the entire output budget.
-        required=sum(len(m['content'].encode('utf-8')) for m in wire)+(self.max_tokens or 2500)+512
-        fixed=getattr(self,'fixed_context',None)
-        if fixed is not None and (type(fixed) is not int or not self.num_ctx<=fixed<=65536):
+        fixed = getattr(self, 'fixed_context', None)
+        if fixed is not None and (type(fixed) is not int or not self.num_ctx <= fixed <= 65536):
             raise ValueError('Invalid fixed native context')
-        context=fixed if fixed is not None else max(self.num_ctx,math.ceil(required/4096)*4096)
-        if context>65536 or required>context:
-            from PineBioML.report.clinical_report import ModelOutputError
-            raise ModelOutputError('Report request exceeds the bounded native context; no request sent')
+        server_guard = self.uses_server_context_guard()
+        if server_guard:
+            context = fixed
+        else:
+            # Older endpoints use a conservative byte bound with room for the
+            # chat template and the entire output budget.
+            required = sum(len(m['content'].encode('utf-8')) for m in wire) + (self.max_tokens or 2500) + 512
+            context = fixed if fixed is not None else max(self.num_ctx, math.ceil(required / 4096) * 4096)
+            if context > 65536 or required > context:
+                from PineBioML.report.clinical_report import ModelOutputError
+                raise ModelOutputError('Report request exceeds the bounded native context; no request sent')
         options=dict(num_ctx=context,num_batch=self.num_batch,num_predict=self.max_tokens or 2500,
                      temperature=self.temperature if self.temperature is not None else 0)
         payload=dict(model=self.model_name,messages=wire,stream=False,options=options)
+        if server_guard:
+            # The verified Ollama release tokenizes the actual rendered input.
+            # Preserve both messages, and let generation stop before context shift.
+            payload.update(truncate=False, shift=False)
         if self.response_format:
             if self.response_format.get('type')=='json_schema':
                 payload['format']=self.response_format['json_schema']['schema']
             elif self.response_format.get('type')=='json_object':payload['format']='json'
             else:raise ValueError('Unsupported native response format')
         endpoint=str(self.inference_base_url).rstrip('/').removesuffix('/v1')+'/api/chat'
-        with httpx.Client(timeout=self.timeout) as client:
+        with httpx.Client(timeout=self.timeout, trust_env=not server_guard) as client:
             response=client.post(endpoint,json=payload)
             response.raise_for_status()
             data=response.json()
@@ -75,7 +83,16 @@ class NativeOllamaReportModel:
                            inference_server_version=getattr(self,'inference_server_version',None))
         if getattr(self,'fixed_context',None) is not None:
             profile.update(context_policy='fixed',context_tokens=self.fixed_context)
+        if self.uses_server_context_guard():
+            profile['prompt_overflow'] = 'backend_no_truncate_no_shift'
         return profile
+
+    def uses_server_context_guard(self):
+        # These chat flags are verified against the pinned private release.
+        return (getattr(self, 'fixed_context', None) is not None
+                and getattr(self, 'inference_server_version', None) == '0.40.25'
+                and bool(getattr(self, 'endpoint_identity_sha256', None))
+                and self.inference_base_url != self.openai_api_base)
 
     def checkpoint_reference_profile(self):
         return dict(transport='ollama_native',model=self.model_name,context_min=self.num_ctx,

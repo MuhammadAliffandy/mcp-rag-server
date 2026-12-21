@@ -805,10 +805,23 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         prior_private_config=dict(model_config)
         if native:
             old_profile=dict(model_config['runtime_profile'])
-            for key in ['context_policy','context_tokens']:old_profile.pop(key,None)
+            for key in ['context_policy', 'context_tokens', 'prompt_overflow']:
+                old_profile.pop(key, None)
             prior_private_config['runtime_profile']=old_profile
         for old_config in ([prior_private_config,native_reference_config,legacy_model_config] if native else [model_config]):
             compatible_fingerprints.append(digest(dict(summary=s,sources=retrieved,model=old_config,code=prior_private_code)))
+        # a9683a7: read checkpoints from the preceding private runtime profile.
+        larger_context_code = {**code_hashes,
+                               'PineBioML/report/clinical_report.py': '3dd426603cbf2af0c89bc52216408db70cfde305275398c8848097f56ced6355',
+                               'PineBioML/model/ollama_report.py': 'f0b5208fe08c4dc399e5e5840570aa4145d3dd8f24148db481baec9d5c2ae005'}
+        old_configs = [model_config]
+        if native:
+            old_configs = [prior_private_config, native_reference_config, legacy_model_config]
+            if llm.uses_server_context_guard():
+                larger_profile = dict(prior_private_config['runtime_profile'], context_policy='fixed', context_tokens=65536)
+                old_configs.append(dict(model_config, runtime_profile=larger_profile))
+        for old_config in old_configs:
+            compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=old_config, code=larger_context_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
                                      compatible_fingerprints=compatible_fingerprints) if resume else {}

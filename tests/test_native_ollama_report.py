@@ -11,6 +11,7 @@ import httpx
 from langchain_openai import ChatOpenAI
 from PineBioML.clinical import ClinicalDataset, ROOT
 from PineBioML.model.ollama_report import NativeOllamaReportModel, native_report_model
+from PineBioML.model.ollama_identity import bind_verified_endpoint
 from PineBioML.report import clinical_report as reports
 from PineBioML.report.checkpoints import digest, save_checkpoint
 from check_report_service import check_service
@@ -82,15 +83,22 @@ class NativeTests(unittest.TestCase):
             self.assertGreaterEqual(body['options']['num_ctx'],32768)
 
     def test_fixed_context_stays_constant_across_probes_and_output_budget_changes(self):
-        self.model.fixed_context=65536
+        metadata = dict(modelfile='FROM /blobs/sha256-' + 'a' * 64)
+        isolated = bind_verified_endpoint(self.model, 'http://127.0.0.1:11435/v1', metadata, metadata, '0.40.25')
+        isolated.fixed_context = 32768
+        long_prompt = 'a' * 40000
         with patch('PineBioML.model.ollama_report.httpx.Client',side_effect=self.factory):
-            result=check_service(self.model,progress=lambda _:None)
-            self.model.bind(max_tokens=4096).invoke([('human','a'*40000)])
+            result = check_service(isolated, progress=lambda _: None)
+            isolated.bind(max_tokens=4096).invoke([('human', long_prompt)])
         self.assertEqual(result['status'],'PASS');self.assertEqual(len(self.requests),4)
-        self.assertEqual([body['options']['num_ctx'] for _,body in self.requests],[65536]*4)
+        for _, body in self.requests:
+            self.assertEqual(body['options']['num_ctx'], 32768)
+            self.assertIs(body['truncate'], False)
+            self.assertIs(body['shift'], False)
         self.assertEqual(self.requests[-1][1]['options']['num_predict'],4096)
-        self.assertEqual(self.model.runtime_profile()['context_tokens'],65536)
-        self.assertEqual(self.model.checkpoint_reference_profile()['context_min'],32768)
+        self.assertEqual(self.requests[-1][1]['messages'][0]['content'], long_prompt)
+        self.assertEqual(isolated.runtime_profile()['prompt_overflow'], 'backend_no_truncate_no_shift')
+        self.assertEqual(isolated.checkpoint_reference_profile()['context_min'], 32768)
 
     def test_fixed_context_rejects_oversized_input_without_sending_or_truncating(self):
         self.model.fixed_context=32768
