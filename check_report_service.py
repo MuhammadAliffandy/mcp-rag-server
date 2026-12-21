@@ -56,7 +56,7 @@ def probe_four_source_schema(model,progress):
     response_format=report_response_format([],computed_answer='SERVICE_CHECK_OK')
     slots={f'S{i}':{'type':'object','additionalProperties':False,'required':['quote_id','statement'],
                    'properties':{'quote_id':{'type':'string','minLength':1,'enum':[f'S{i}Q{q}' for q in range(1,7)]},
-                                 'statement':{'type':'string','minLength':1}}} for i in range(1,5)}
+                                 'statement':{'type':'string','minLength':1,'maxLength':600}}} for i in range(1,5)}
     response_format['json_schema']['schema']['properties']['evidence']={
         'type':'object','properties':slots,'required':list(slots),'additionalProperties':False}
     progress('Service check: four-source production JSON schema; 28000 synthetic context characters; no patient data.')

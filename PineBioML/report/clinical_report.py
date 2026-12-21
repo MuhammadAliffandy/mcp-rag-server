@@ -358,7 +358,7 @@ def report_response_format(passages, computed_answer=None, category=''):
             year_type['enum'] = years
         properties = {
             'quote_id': id_type,
-            'statement': {'type': 'string', 'minLength': 1},
+            'statement': {'type': 'string', 'minLength': 1, 'maxLength': 600},
         }
         if not reviewed:
             properties.update(citation={'type': 'string', 'minLength': 1}, year=year_type)
@@ -388,13 +388,15 @@ def report_response_format(passages, computed_answer=None, category=''):
     answer = {'type': 'string', 'minLength': 1}
     if computed_answer is not None:
         answer['enum'] = [computed_answer]
+    else:
+        answer['maxLength'] = 2400 if category=='Q4.4' else 1600
     schema = {
         'type': 'object', 'additionalProperties': False,
         'properties': {
             'answer': answer,
-            'rationale': {'type': 'string'},
+            'rationale': {'type': 'string', 'maxLength': 600},
             'evidence': evidence_schema,
-            'flags': {'type': 'array', 'items': {'type': 'string'}},
+            'flags': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'maxLength': 240}},
         },
         'required': ['answer', 'rationale', 'evidence', 'flags'],
     }
@@ -568,6 +570,19 @@ def service_error_details(error):
     return dict(status_code=status,reason=reason)
 
 
+def save_truncated_output(content,metadata,category,budget,directory=None):
+    """Preserve rejected output privately; never print clinical response text."""
+    directory=Path(directory or ROOT/'eval_results/request_errors')
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    record=dict(category=category,kind='output_token_limit',output_budget=budget,
+                metadata={key:metadata[key] for key in ['finish_reason','done_reason','eval_count','prompt_eval_count'] if key in metadata},
+                rejected_partial_response=content,privacy='Private model output; may contain clinical data. Do not publish.')
+    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=directory,prefix='output_truncated_',suffix='.json',delete=False) as stream:
+        json.dump(record,stream,ensure_ascii=True,indent=2,default=str)
+        stream.flush();os.fsync(stream.fileno())
+        return Path(stream.name)
+
+
 def request_model_output(llm, instructions, payload, passages, category, progress=None):
     """One correction attempt, with the original evidence validation preserved."""
     emit = progress or (lambda message: None)
@@ -593,13 +608,25 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                          'For those sources use the exact source bibliography; never combine sources or guess a trial. '
                          'Select one quote_id per source. The schema specifies which fields to return.')
     # LangChain's ChatOpenAI forwards this schema to Ollama's compatible API.
-    model = llm.bind(response_format=response_format) if hasattr(llm, 'bind') else llm
+    binding=dict(response_format=response_format)
+    if category=='Q4.4':binding['max_tokens']=4096
+    model = llm.bind(**binding) if hasattr(llm, 'bind') else llm
+    output_budget=4096 if category=='Q4.4' else getattr(llm,'max_tokens',None)
+    instructions += ('\nWrite concise, completed prose. Rationale: one or two sentences, at most 600 characters. '
+                     'Each evidence statement: one focused recommendation, at most 600 characters; '
+                     'do not copy full passages or repeat source text. Flags: at most eight short items, '
+                     'each at most 240 characters. Follow all string limits in the schema.')
+    if category=='Q4.4':
+        instructions += (' Group infection screening, vaccinations and their timing compactly in the answer '
+                         '(at most 2400 characters). State that vaccination history and serology results are unavailable; '
+                         'do not assume immunity or prior vaccination.')
     instructions += ('\nREQUIRED JSON SCHEMA (use these exact property names, not headings or labels):\n'
                      + json.dumps(response_format['json_schema']['schema'], ensure_ascii=False))
     correction = ''
     for attempt in range(1, 3):
         human = json.dumps(wire_payload, ensure_ascii=False)
-        emit(f'{category}: model request {attempt}/2 started; input {len(instructions + correction) + len(human)} characters')
+        emit(f'{category}: model request {attempt}/2 started; input {len(instructions + correction) + len(human)} characters'
+             +(f'; output budget {output_budget} tokens' if output_budget is not None else ''))
         started = time.monotonic()
         finished = threading.Event()
         def heartbeat():
@@ -645,7 +672,15 @@ def request_model_output(llm, instructions, payload, passages, category, progres
         emit(f'{category}: model response received after {time.monotonic()-started:.1f}s')
         try:
             if truncated:
-                raise ValueError('Model response hit the output token limit')
+                try:
+                    path=save_truncated_output(content,metadata,category,output_budget)
+                    emit(f'{category}: private truncated-output diagnostic saved: {path}')
+                except (OSError,ValueError,TypeError):
+                    emit(f'{category}: could not save truncated-output diagnostic')
+                details=[]
+                if output_budget is not None:details.append(f'budget={output_budget}')
+                if type(metadata.get('eval_count')) is int:details.append(f'generated={metadata["eval_count"]}')
+                raise ValueError('Model response hit the output token limit'+(' ('+', '.join(details)+')' if details else ''))
             decoded = flatten_evidence_slots(parse_model_json(content), catalogue)
             entries = decoded.get('evidence', []) if isinstance(decoded, dict) else []
             for entry in entries if isinstance(entries, list) else []:
@@ -674,6 +709,9 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                             'For legacy sources use quote_id, statement, citation, year and verify that source bibliography. '
                             'Never generate citation or year for a reviewed source. '
                             'Choose an existing quote_id, one per source. No extra properties or markdown.')
+            if truncated:
+                correction += (' Your response was cut off. Rewrite the whole JSON more concisely within the schema limits. '
+                               'Do not continue the partial JSON; do not repeat recommendations or add explanation outside JSON.')
             if passages and all(reviewed_reference(p) for p in passages):
                 correction += (' evidence must be an object with all required source slots, not an array. '
                                'Return one property per slot, using only that slot\'s quote IDs: '
@@ -742,6 +780,13 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
                         'PineBioML/report/checkpoints.py': checkpoint_hash}
             old_code.pop('PineBioML/model/ollama_report.py',None)
             compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=legacy_model_config, code=old_code)))
+        # 3e5ffc9 / 4eec4da: checkpoints before per-question output bounds.
+        old_native_code={**code_hashes,
+                             'PineBioML/report/clinical_report.py':'97e11b1443cc2433f0f356f722b36436ad9d79c2dda1b6b139784e7029bb8d82',
+                             'PineBioML/model/ollama_report.py':'3caf2be6d81ed691c99f3023088b03bae16469f3eed5e8d9645a734407b6e8c2',
+                             'PineBioML/report/checkpoints.py':'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'}
+        for old_config in ([model_config,legacy_model_config] if native else [model_config]):
+            compatible_fingerprints.append(digest(dict(summary=s,sources=retrieved,model=old_config,code=old_native_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
                                      compatible_fingerprints=compatible_fingerprints) if resume else {}

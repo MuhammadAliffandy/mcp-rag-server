@@ -18,9 +18,13 @@ class NativeOllamaReportModel:
         self.num_ctx=num_ctx;self.num_batch=num_batch;self.response_format=None
 
     def bind(self,**kwargs):
-        if set(kwargs)-{'response_format'}:raise ValueError('Unsupported native report binding')
+        if set(kwargs)-{'response_format','max_tokens'}:raise ValueError('Unsupported native report binding')
         result=copy.copy(self)
         result.response_format=kwargs.get('response_format',self.response_format)
+        if 'max_tokens' in kwargs:
+            limit=kwargs['max_tokens']
+            if type(limit) is not int or not 1<=limit<=8192:raise ValueError('Invalid native output budget')
+            result.max_tokens=limit
         return result
 
     def invoke(self,messages):
