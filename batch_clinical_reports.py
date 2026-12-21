@@ -1,5 +1,6 @@
 """Sequential, resumable per-patient report batch for the current UC workbook."""
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import hashlib
@@ -16,12 +17,17 @@ from PineBioML.report.clinical_report import (
     QUESTIONS, ModelOutputError, ModelRequestError, generate_report, export_docx, retrieve,
 )
 from PineBioML.report.source_references import preflight_references
+from PineBioML.report.checkpoints import digest
 
 
 FAILURES = {'PREFLIGHT_FAILED', 'FAILED_REQUEST', 'FAILED_VALIDATION', 'FAILED_RUNTIME'}
 
 
 class BatchAlreadyRunningError(ValueError):
+    pass
+
+
+class RetrySetupError(ValueError):
     pass
 
 
@@ -86,10 +92,56 @@ def export_pair(report,output,stem,exporter):
             if path.exists():path.unlink()
 
 
+def load_retry_manifest(path,entered_date,patient_ids,dataset_sha256):
+    try:
+        previous=json.loads(path.read_text())
+        rows=previous['patients']
+        if (previous['schema_version']!='2026-12-15' or previous['entered_date']!=entered_date
+                or previous['dataset_sha256']!=dataset_sha256
+                or [row['patient_id'] for row in rows]!=list(patient_ids)
+                or any(row['status'] not in FAILURES|{'SUCCESS','PENDING','RUNNING'} for row in rows)):
+            raise ValueError('Mismatch')
+        if any(row['status']=='RUNNING' for row in rows):
+            raise ValueError('Running or interrupted job; inspect its process before resuming')
+        return previous
+    except (OSError,ValueError,KeyError,TypeError):
+        raise RetrySetupError('Retry requires a readable matching manifest, date, dataset and patient range, with no RUNNING rows') from None
+
+
+def verify_retained_success(row,output,summary):
+    """Retain a recorded success only when its saved artifacts still match."""
+    try:
+        stem=f'Patient_{row["patient_id"]}_{summary["index_date"].replace("/","-")}'
+        if row['report_docx']!=stem+'.docx' or row['report_json']!=stem+'.json':raise ValueError('Wrong paths')
+        word=output/row['report_docx'];structured=output/row['report_json']
+        if hashlib.sha256(word.read_bytes()).hexdigest()!=row['report_sha256']:raise ValueError('Word hash mismatch')
+        raw=structured.read_bytes();report=json.loads(raw)
+        if (report['header']['patient_id']!=row['patient_id']
+                or report['header']['entered_date']!=summary['entered_date']
+                or report['header']['index_date']!=summary['index_date']
+                or list(report['blocks'])!=list(QUESTIONS)):
+            raise ValueError('Report identity mismatch')
+        if row.get('report_json_sha256'):
+            if hashlib.sha256(raw).hexdigest()!=row['report_json_sha256']:raise ValueError('JSON hash mismatch')
+        else:
+            # Prior releases recorded a Word hash only. Cross-check their JSON against
+            # the complete validated checkpoint instead of trusting file existence.
+            checkpoint_name=f'Patient_{row["patient_id"]}_entered_{summary["entered_date"].replace("/","-")}_checkpoint.json'
+            checkpoint=json.loads((output/checkpoint_name).read_text())
+            blocks=checkpoint['blocks']
+            if (checkpoint['version']!=1 or blocks!=report['blocks']
+                    or set(checkpoint['block_hashes'])!=set(blocks)
+                    or any(digest(block)!=checkpoint['block_hashes'][cat] for cat,block in blocks.items())):
+                raise ValueError('Checkpoint mismatch')
+    except (OSError,ValueError,KeyError,TypeError):
+        raise RetrySetupError(f'Patient {row["patient_id"]}: saved SUCCESS artifacts are missing or inconsistent; original manifest was preserved') from None
+
+
 def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,timeout_seconds=300,
               resume=True,preflight_only=False,dataset=None,retriever=retrieve,
-              model_factory=None,generator=generate_report,exporter=export_docx,progress=print):
+              model_factory=None,generator=generate_report,exporter=export_docx,progress=print,retry_failed=False):
     entered_date=date.fromisoformat(entered_date).isoformat()
+    if retry_failed and not resume:raise RetrySetupError('--retry-failed cannot be combined with --fresh')
     if not math.isfinite(timeout_seconds) or timeout_seconds<=0:raise ValueError('Timeout must be positive and finite')
     dataset=dataset or ClinicalDataset()
     end_patient=dataset.patient_count if end_patient is None else end_patient
@@ -97,33 +149,62 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
     output=Path(output_dir or Path('clinical_reports')/('batch_'+entered_date))
     output.mkdir(parents=True,exist_ok=True);(output/'logs').mkdir(exist_ok=True)
     manifest_path=output/'batch_manifest.json'
-    if manifest_path.exists():
-        stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
-        previous=output/'history'/f'batch_manifest_{stamp}.json'
-        # Archive even an unreadable manifest before writing any new run state.
-        previous.parent.mkdir(exist_ok=True)
-        previous.write_bytes(manifest_path.read_bytes())
+    dataset_sha256=hashlib.sha256(Path(dataset.path).read_bytes()).hexdigest() if hasattr(dataset,'path') else None
+    previous_manifest=load_retry_manifest(manifest_path,entered_date,range(start_patient,end_patient+1),dataset_sha256) if retry_failed else None
+    retry_ids={row['patient_id'] for row in previous_manifest['patients'] if row['status'] in FAILURES} if retry_failed else None
+    if retry_failed:
+        progress(f'Retry selection: {len(retry_ids)} failed patient(s); {sum(r["status"]=="SUCCESS" for r in previous_manifest["patients"])} recorded successes will be retained.')
+        progress('Retry patient IDs: '+(', '.join(map(str,sorted(retry_ids))) or 'none'))
+        for reason,count in Counter(row.get('error','No recorded reason') for row in previous_manifest['patients'] if row['patient_id'] in retry_ids).most_common():
+            progress(f'Previous failure ({count} patient(s)): {reason}')
+        if not retry_ids:
+            progress('No failed patients selected; manifest and outputs unchanged. Pending patients require a regular resumed run.')
+            return previous_manifest
     manifest=dict(schema_version='2026-12-15',entered_date=entered_date,started_at=now(),
                   status='PREFLIGHT',archive=None,patients=[],clinical_review='PENDING',
                   model_timeout_seconds=timeout_seconds,resume_enabled=resume,
                   dataset_name=Path(dataset.path).name if hasattr(dataset,'path') else 'test-dataset',
-                  dataset_sha256=hashlib.sha256(Path(dataset.path).read_bytes()).hexdigest() if hasattr(dataset,'path') else None)
+                  dataset_sha256=dataset_sha256)
+    if retry_failed:
+        manifest.update(retry_patient_ids=sorted(retry_ids),previous_started_at=previous_manifest.get('started_at'),
+                        previous_archive=previous_manifest.get('archive'),model_name=previous_manifest.get('model_name'))
     progress(f'Batch started {manifest["started_at"]}; entered date {entered_date}; patients {start_patient}-{end_patient}.')
-    summaries={}
+    summaries={};preflight_errors=set()
     for pid in range(start_patient,end_patient+1):
         row=dict(patient_id=pid,status='PENDING',report_docx=None,report_json=None,
                  checkpoint=f'Patient_{pid}_entered_{entered_date}_checkpoint.json',log=f'logs/Patient_{pid}.log')
+        if retry_failed:row=dict(previous_manifest['patients'][pid-start_patient])
+        if retry_failed and pid not in retry_ids and row['status']!='SUCCESS':
+            manifest['patients'].append(row)
+            continue
+        old_failure=dict(status=row['status'],error=row.get('error'),error_type=row.get('error_type'))
+        passed=False
         try:
             summary=dataset.summary(pid,entered_date);summaries[pid]=summary
+            if retry_failed and row['status']=='SUCCESS':verify_retained_success(row,output,summary)
             row['index_date']=summary['index_date']
+            passed=True
         except (ClinicalDataError,ValueError) as error:
+            if retry_failed and row['status']=='SUCCESS':raise RetrySetupError(f'Patient {pid}: retained success failed verification; original manifest unchanged') from None
+            preflight_errors.add(pid)
             row.update(status='PREFLIGHT_FAILED',error_type=type(error).__name__,error='Patient data failed deterministic preflight')
+        if retry_failed and pid in retry_ids and passed:
+            # Keep the failure selectable until its actual attempt starts, including
+            # when shared source/model setup fails or a retry pauses before reaching it.
+            row['previous_failure']=old_failure
         manifest['patients'].append(row)
-    persist(manifest,manifest_path)
+    # A retry preflight writes its plan separately, leaving the failed-patient selection intact.
+    state_path=output/'retry_plan.json' if retry_failed and preflight_only else manifest_path
+    if manifest_path.exists() and state_path==manifest_path:
+        stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        previous=output/'history'/f'batch_manifest_{stamp}.json'
+        previous.parent.mkdir(exist_ok=True)
+        previous.write_bytes(manifest_path.read_bytes())
+    persist(manifest,state_path)
     progress(f'Patient preflight: {len(summaries)}/{len(manifest["patients"])} ready; anonymous numbering only.')
     if not summaries:
-        manifest['status']='PREFLIGHT_HAS_ERRORS';persist(manifest,manifest_path)
-        progress(f'No patients passed data preflight. See {manifest_path}')
+        manifest['status']='PREFLIGHT_HAS_ERRORS';persist(manifest,state_path)
+        progress(f'No patients passed data preflight. See {state_path}')
         return manifest
     progress('Checking shared guideline/reference preflight; no model call yet.')
     try:
@@ -132,18 +213,18 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
         issues=preflight_references(sources)
         if issues:
             manifest.update(status='BLOCKED_SOURCE_METADATA',source_issues=issues)
-            persist(manifest,manifest_path)
-            progress(f'Batch blocked before model calls: {len(issues)} source metadata issue(s). See {manifest_path}')
+            persist(manifest,state_path)
+            progress(f'Batch blocked before model calls: {len(issues)} source metadata issue(s). See {state_path}')
             return manifest
     except Exception as error:
         manifest.update(status='BLOCKED_SOURCE_PREFLIGHT',error_type=type(error).__name__)
-        persist(manifest,manifest_path)
-        progress(f'Guideline preflight failed ({type(error).__name__}). See {manifest_path}')
+        persist(manifest,state_path)
+        progress(f'Guideline preflight failed ({type(error).__name__}). See {state_path}')
         return manifest
     if preflight_only:
-        manifest['status']='PREFLIGHT_READY' if not manifest['counts']['failed'] else 'PREFLIGHT_HAS_ERRORS'
-        persist(manifest,manifest_path)
-        progress(f'{manifest["status"]}: {manifest_path}; no model was called.')
+        manifest['status']='PREFLIGHT_READY' if not preflight_errors else 'PREFLIGHT_HAS_ERRORS'
+        persist(manifest,state_path)
+        progress(f'{manifest["status"]}: {state_path}; no model was called.')
         return manifest
     if model_factory is None:
         def model_factory():
@@ -151,6 +232,8 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
             return get_llm(temperature=0,max_tokens=2500,timeout_seconds=timeout_seconds,max_retries=0)
     try:
         model=model_factory()
+        if retry_failed and str(getattr(model,'model_name','configured-model'))!=previous_manifest.get('model_name'):
+            raise ValueError('Retry model must match the previous model')
     except Exception as error:
         manifest.update(status='BLOCKED_MODEL_SETUP',error_type=type(error).__name__)
         persist(manifest,manifest_path)
@@ -162,7 +245,10 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
     consecutive_request_failures=0
     consecutive_validation_failures=0;last_validation_error=None
     for row in manifest['patients']:
-        if row['status']=='PREFLIGHT_FAILED':continue
+        if retry_failed and row['patient_id'] not in retry_ids:
+            progress(f'[Patient {row["patient_id"]}] retained {row["status"]}; not regenerated')
+            continue
+        if row['patient_id'] in preflight_errors:continue
         pid=row['patient_id'];row.update(status='RUNNING',started_at=now())
         persist(manifest,manifest_path)
         progress(f'Patient {pid}/{end_patient}: starting or resuming; index {row["index_date"]}')
@@ -182,7 +268,9 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
                 stem=f'Patient_{pid}_{row["index_date"].replace("/","-")}'
                 docx_path,json_path=export_pair(report,output,stem,exporter)
                 row.update(status='SUCCESS',report_docx=docx_path.name,report_json=json_path.name,
-                           report_sha256=hashlib.sha256(docx_path.read_bytes()).hexdigest())
+                           report_sha256=hashlib.sha256(docx_path.read_bytes()).hexdigest(),
+                           report_json_sha256=hashlib.sha256(json_path.read_bytes()).hexdigest())
+                row.pop('error',None);row.pop('error_type',None)
                 consecutive_request_failures=0
                 consecutive_validation_failures=0;last_validation_error=None
                 log_progress('SUCCESS: Word and JSON exported; clinical review remains pending.')
@@ -240,16 +328,21 @@ def main():
     parser.add_argument('--output-dir',type=Path)
     parser.add_argument('--timeout-seconds',type=float,default=300)
     parser.add_argument('--preflight-only',action='store_true')
+    parser.add_argument('--retry-failed',action='store_true',help='Retry only failed rows from a matching manifest; retain verified SUCCESS outputs')
     parser.add_argument('--fresh',action='store_true',help='Start new question checkpoints instead of resuming')
     args=parser.parse_args()
+    if args.retry_failed and args.fresh:parser.error('--retry-failed cannot be combined with --fresh')
     try:
         output=args.output_dir or Path('clinical_reports')/('batch_'+args.entered_date)
         with batch_lock(output):
             manifest=run_batch(args.entered_date,args.start_patient,args.end_patient,output,args.timeout_seconds,
                                resume=not args.fresh,preflight_only=args.preflight_only,
+                               retry_failed=args.retry_failed,
                                progress=lambda message:print(message,flush=True))
     except BatchAlreadyRunningError:
         parser.exit(2,'Another batch is using this output directory; do not start a duplicate.\n')
+    except RetrySetupError as error:
+        parser.exit(2,f'{error}\n')
     except (ValueError,OSError) as error:
         parser.exit(2,f'Batch setup failed: {type(error).__name__}. Verify date, range and output path.\n')
     raise SystemExit(0 if manifest['status'] in {'COMPLETE','PREFLIGHT_READY'} else 1)
