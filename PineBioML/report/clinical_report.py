@@ -212,9 +212,25 @@ def format_source_citation(citation, year, passage):
     return reference['citation'] if reference else ', '.join(parts + [str(year)])
 
 
-def plain_report_text(value, field):
+def strip_source_footnotes(value, source_text):
+    """Drop only asterisk annotations whose attached word occurs in this source."""
+    # PDF figure footnotes such as HD-WLE**** are not Markdown emphasis.
+    trailing = set(re.findall(r'(?<![\w-])([\w-]+)(\*{2,})(?!\*)', source_text))
+    for label, marker in sorted(trailing, key=lambda item: -len(item[1])):
+        value = re.sub(r'(?<![\w-])'+re.escape(label+marker)+r'(?![\w*])',
+                       lambda match: label, value)
+    leading = set(re.findall(r'(?<!\S)(\*{2,})([A-Za-z][\w-]*)', source_text))
+    for marker, label in sorted(leading, key=lambda item: -len(item[0])):
+        value = re.sub(r'(?<!\S)'+re.escape(marker+label)+r'(?![\w-])',
+                       lambda match: label, value)
+    return value
+
+
+def plain_report_text(value, field, source_text=''):
     """Remove presentation wrappers only; reject placeholders without logging values."""
-    value = re.sub(r'\*\*(\S(?:[^\n]*?\S)?)\*\*', r'\1', value)
+    # Emphasis delimiters are exactly two stars, not a slice of a PDF footnote run.
+    value = re.sub(r'(?<!\*)\*\*(?!\*)([^\s*](?:[^*\n]*?[^\s*])?)\*\*(?!\*)', r'\1', value)
+    value = strip_source_footnotes(value, source_text)
     value = re.sub(r'(?m)^[ \t]{0,3}#{1,6}[ \t]+(?=\S)', '', value)
     patterns = [
         ('placeholder', r'\[(?:X|exam|Society, Year|Author, Year)\]'),
@@ -260,7 +276,8 @@ def validate_model_output(result,passages):
         result[key] = plain_report_text(result[key], key)
     result['flags'] = [plain_report_text(value, f'flags[{i}]') for i, value in enumerate(result['flags'])]
     for i, entry in enumerate(result['evidence']):
-        entry['statement'] = plain_report_text(entry['statement'], f'evidence[{i}].statement')
+        entry['statement'] = plain_report_text(entry['statement'], f'evidence[{i}].statement',
+                                              sources[entry['source_id']]['text'])
     return result
 
 
@@ -614,15 +631,22 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         model_config['client_type'] = type(llm).__module__ + '.' + type(llm).__qualname__
         code_hashes = {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
         fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config, code=code_hashes))
-        # Exact compatibility with 138ce62/6b3927d, not a general bypass for code changes.
-        # Every current input, source, model option and unchanged code hash still matches.
-        legacy_code = {**code_hashes,
-                       'PineBioML/report/clinical_report.py': '473b41c0950a12f57a43aee72e1b274939d3c0802df8c0ac103d812b3766ae35',
-                       'PineBioML/report/checkpoints.py': '9c476f0d69787611ec63568384b12e00fb29469c0f2a8314fd61113694d3eeec'}
-        legacy_fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config, code=legacy_code))
+        # Exact released code pairs only. All semantic inputs and other code must match.
+        compatible_fingerprints = []
+        for report_hash, checkpoint_hash in [
+            # 138ce62 / 6b3927d
+            ('473b41c0950a12f57a43aee72e1b274939d3c0802df8c0ac103d812b3766ae35',
+             '9c476f0d69787611ec63568384b12e00fb29469c0f2a8314fd61113694d3eeec'),
+            # efa7177 / e5b0adc: source-footnote fix preserves these saved blocks too.
+            ('8675cee932bf2aa034026fb2f11ffe8031401709352f9110487da5b8f75302b1',
+             'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
+        ]:
+            old_code = {**code_hashes, 'PineBioML/report/clinical_report.py': report_hash,
+                        'PineBioML/report/checkpoints.py': checkpoint_hash}
+            compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=model_config, code=old_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
-                                     compatible_fingerprints=(legacy_fingerprint,)) if resume else {}
+                                     compatible_fingerprints=compatible_fingerprints) if resume else {}
             previous = {}
             for category, block in blocks.items():
                 if (block.get('heading') != f'{category} {QUESTIONS[category]["question"]}'
