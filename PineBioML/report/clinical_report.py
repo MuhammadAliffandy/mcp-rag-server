@@ -1,6 +1,7 @@
 """Fixed-layout reports from one deterministic summary and traceable PDF passages."""
 from collections import defaultdict
 from datetime import date
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 import json
@@ -9,6 +10,8 @@ import time
 import unicodedata
 import threading
 import hashlib
+import os
+import tempfile
 
 from PineBioML.clinical import ClinicalDataset, ROOT
 from PineBioML.report.source_references import reviewed_reference, preflight_references
@@ -509,16 +512,50 @@ def request_failure_kind(error):
     return None
 
 
+def service_error_body(error):
+    body=getattr(error,'body',None)
+    if body is not None:return body
+    response=getattr(error,'response',None)
+    if response is not None:
+        try:return response.json()
+        except (ValueError,AttributeError):return getattr(response,'text','')[:16000]
+    return None
+
+
+def save_service_error(error,category,model,input_characters,directory=None):
+    """Private backend body only: no request messages, patient summary or headers."""
+    directory=Path(directory or ROOT/'eval_results/request_errors')
+    directory.mkdir(parents=True,exist_ok=True,mode=0o700)
+    body=json.dumps(service_error_body(error),ensure_ascii=True,default=str)[:16000]
+    secret=getattr(model,'openai_api_key',None)
+    secret=secret.get_secret_value() if hasattr(secret,'get_secret_value') else ''
+    if secret and secret!='ollama':body=body.replace(secret,'[REDACTED]')
+    body=re.sub(r'sk-[A-Za-z0-9_-]+','[REDACTED]',body)
+    record=dict(created_at=datetime.now(timezone.utc).isoformat(),category=category,
+                model_name=str(getattr(model,'model_name','configured-model')),input_characters=input_characters,
+                **service_error_details(error),backend_error_body=body,
+                request_messages_copied=False,privacy='Private: backend messages might echo request or generated clinical text. Do not publish.')
+    with tempfile.NamedTemporaryFile('w',encoding='utf-8',dir=directory,prefix='http_error_',suffix='.json',delete=False) as stream:
+        json.dump(record,stream,indent=2);stream.flush();os.fsync(stream.fileno())
+        return Path(stream.name)
+
+
 def service_error_details(error):
     """Classify server failures using fixed labels; never expose request/body text."""
     status=getattr(error,'status_code',None)
     if status is None:status=getattr(getattr(error,'response',None),'status_code',None)
-    body=str(getattr(error,'body',''))[:20000].lower()
+    body=str(service_error_body(error))[:20000].lower()
     reason='unclassified'
     if 'out of memory' in body or 'unable to allocate' in body or 'requires more system memory' in body:
         reason='out_of_memory'
-    elif 'runner' in body and any(word in body for word in ['terminated','crashed','failed','killed']):
+    elif 'runner' in body and any(word in body for word in ['terminated','crashed','failed','killed','stopped']):
         reason='runner_failed'
+    elif 'unexpected eof' in body or 'connection reset by peer' in body or 'broken pipe' in body:
+        reason='backend_connection_lost'
+    elif 'cuda error' in body or 'ggml_cuda' in body or 'cublas' in body:
+        reason='gpu_error'
+    elif 'error parsing tool call' in body:
+        reason='tool_call_parse_error'
     elif ('schema' in body or 'grammar' in body) and any(word in body for word in ['invalid','unsupported','failed']):
         reason='schema_rejected'
     elif 'context length' in body or 'context window' in body or 'too many tokens' in body:
@@ -579,6 +616,11 @@ def request_model_output(llm, instructions, payload, passages, category, progres
             elapsed = time.monotonic() - started
             if kind in {'server','http'}:
                 details=service_error_details(error)
+                try:
+                    diagnostic=save_service_error(error,category,llm,len(instructions+correction)+len(human))
+                    emit(f'{category}: private backend diagnostic saved: {diagnostic}')
+                except (OSError,ValueError,TypeError):
+                    emit(f'{category}: could not save private backend diagnostic')
                 message=(f'{category}: model service HTTP {details["status_code"]}; reason={details["reason"]}; '
                          f'after {elapsed:.1f}s. Batch must pause; saved checkpoints remain available.')
                 emit(message)
@@ -679,6 +721,9 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
              'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
             # 151522c: retain questions completed before the model-service failure.
             ('7414536d7d7079f48022b5df6c585a9830008e7b0867ce182e78a13e50c3f114',
+             'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
+            # e74e14c: retain Q4.1 and any other completed questions after readiness passed.
+            ('c64f88d8804517a976d39f1608e1cc78bf02cca6e12aab6870fb361fc627b187',
              'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
         ]:
             old_code = {**code_hashes, 'PineBioML/report/clinical_report.py': report_hash,

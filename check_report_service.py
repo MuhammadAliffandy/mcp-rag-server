@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 from batch_clinical_reports import atomic_json, batch_lock, BatchAlreadyRunningError
 from PineBioML.report.clinical_report import (
     ModelOutputError, ModelRequestError, ModelServiceError, request_model_output, service_error_details,
+    service_error_body, request_failure_kind, parse_model_json, report_response_format,
 )
 
 
@@ -27,7 +28,7 @@ class ProbeModel:
         except Exception as error:
             record=dict(error_type=type(error).__name__,**service_error_details(error))
             # This handler is used only for synthetic probes, never patient requests.
-            body=json.dumps(getattr(error,'body',None),ensure_ascii=True,default=str)
+            body=json.dumps(service_error_body(error),ensure_ascii=True,default=str)
             if self.secret and self.secret!='ollama':body=body.replace(self.secret,'[REDACTED]')
             body=re.sub(r'sk-[A-Za-z0-9_-]+','[REDACTED]',body)
             record['synthetic_probe_error_body']=body[:2000]
@@ -47,6 +48,46 @@ def probe(model,records,progress):
             dict(computed_answer='SERVICE_CHECK_OK',synthetic_context=('Synthetic model-service connectivity test. '*700)[:size]),
             [],'SERVICE-CHECK',progress=progress)
         if value['answer']!='SERVICE_CHECK_OK':raise ModelOutputError('Synthetic probe returned an unexpected answer')
+    probe_four_source_schema(traced,progress)
+
+
+def probe_four_source_schema(model,progress):
+    """Exercise the production four-slot evidence grammar with synthetic text only."""
+    response_format=report_response_format([],computed_answer='SERVICE_CHECK_OK')
+    slots={f'S{i}':{'type':'object','additionalProperties':False,'required':['quote_id','statement'],
+                   'properties':{'quote_id':{'type':'string','minLength':1,'enum':[f'S{i}Q{q}' for q in range(1,7)]},
+                                 'statement':{'type':'string','minLength':1}}} for i in range(1,5)}
+    response_format['json_schema']['schema']['properties']['evidence']={
+        'type':'object','properties':slots,'required':list(slots),'additionalProperties':False}
+    progress('Service check: four-source production JSON schema; 28000 synthetic context characters; no patient data.')
+    bound=model.bind(response_format=response_format)
+    messages=[('system','Software service check only. Return answer SERVICE_CHECK_OK, rationale empty, flags []. '
+                       'Evidence must be an object with S1,S2,S3,S4; each contains its own quote_id such as S1Q1 '
+                       'and statement Software service check. Follow this JSON schema: '+json.dumps(response_format['json_schema']['schema'])),
+              ('human',json.dumps(dict(synthetic_context=('Synthetic model-service test. '*1100)[:28000])))]
+    try:
+        response=bound.invoke(messages)
+    except Exception as error:
+        kind=request_failure_kind(error)
+        if kind in {'server','http'}:
+            details=service_error_details(error)
+            failure=ModelServiceError(f'Four-source schema probe: HTTP {details["status_code"]}; reason={details["reason"]}')
+            failure.status_code=details['status_code'];failure.reason=details['reason']
+            raise failure from None
+        if kind is not None:raise ModelRequestError('Four-source schema probe: model '+kind+' failure') from None
+        raise
+    try:
+        value=parse_model_json(response.content)
+        if (set(value)!={'answer','rationale','evidence','flags'} or value['answer']!='SERVICE_CHECK_OK'
+                or not isinstance(value['rationale'],str) or value['flags']!=[] or set(value['evidence'])!=set(slots)):
+            raise ValueError('Wrong probe fields')
+        for slot in slots:
+            entry=value['evidence'][slot]
+            if (set(entry)!={'quote_id','statement'} or entry['quote_id'] not in slots[slot]['properties']['quote_id']['enum']
+                    or not isinstance(entry['statement'],str) or not entry['statement'].strip()):
+                raise ValueError('Wrong evidence fields')
+    except (ValueError,TypeError,KeyError):
+        raise ModelOutputError('Four-source schema probe returned invalid structured output') from None
 
 
 def reload_local_ollama(model):

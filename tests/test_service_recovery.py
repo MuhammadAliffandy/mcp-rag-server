@@ -113,7 +113,10 @@ class ServiceRecoveryTests(unittest.TestCase):
         requests=[]
         def handler(request):
             requests.append(json.loads(request.content))
-            value=dict(answer='SERVICE_CHECK_OK',rationale='',evidence=[],flags=[])
+            evidence=[]
+            if requests[-1]['response_format']['json_schema']['schema']['properties']['evidence']['type']=='object':
+                evidence={f'S{i}':dict(quote_id=f'S{i}Q1',statement='Software service check.') for i in range(1,5)}
+            value=dict(answer='SERVICE_CHECK_OK',rationale='',evidence=evidence,flags=[])
             return httpx.Response(200,json=dict(id='test',object='chat.completion',created=0,model='mock',
                 choices=[dict(index=0,message=dict(role='assistant',content=json.dumps(value)),finish_reason='stop')]))
         with httpx.Client(transport=httpx.MockTransport(handler)) as client:
@@ -121,8 +124,47 @@ class ServiceRecoveryTests(unittest.TestCase):
             result=check_service(model,progress=lambda _:None)
         self.assertEqual(result['status'],'PASS')
         payloads=[json.loads(r['messages'][-1]['content']) for r in requests]
-        self.assertEqual([len(p['synthetic_context']) for p in payloads],[0,24000])
+        self.assertEqual([len(p['synthetic_context']) for p in payloads],[0,24000,28000])
         self.assertFalse(any('patient_summary' in p for p in payloads))
+        evidence_schema=requests[-1]['response_format']['json_schema']['schema']['properties']['evidence']
+        self.assertEqual(evidence_schema['required'],['S1','S2','S3','S4'])
+        self.assertEqual(len(evidence_schema['properties']['S4']['properties']['quote_id']['enum']),6)
+
+    def test_simple_probes_pass_but_production_schema_http500_blocks_service(self):
+        requests=[]
+        def handler(request):
+            data=json.loads(request.content);requests.append(data)
+            if data['response_format']['json_schema']['schema']['properties']['evidence']['type']=='object':
+                return httpx.Response(500,json={'error':'unexpected EOF'})
+            value=dict(answer='SERVICE_CHECK_OK',rationale='',evidence=[],flags=[])
+            return httpx.Response(200,json=dict(id='test',object='chat.completion',created=0,model='mock',
+                choices=[dict(index=0,message=dict(role='assistant',content=json.dumps(value)),finish_reason='stop')]))
+        with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            model=ChatOpenAI(model='mock',api_key='test',base_url='http://mock.invalid/v1',http_client=client,max_retries=0)
+            result=check_service(model,progress=lambda _:None)
+        self.assertEqual(result['status'],'BLOCKED')
+        self.assertEqual(result['attempts'][0]['errors'][0]['reason'],'backend_connection_lost')
+        self.assertEqual(len(requests),3)
+
+    def test_error_body_fallback_reads_http_response_when_sdk_body_is_missing(self):
+        request=httpx.Request('POST','http://mock.invalid/v1')
+        response=httpx.Response(500,request=request,json={'error':'llama runner has unexpectedly stopped'})
+        error=httpx.HTTPStatusError('Not printed',request=request,response=response)
+        self.assertEqual(reports.service_error_details(error),dict(status_code=500,reason='runner_failed'))
+
+    def test_private_backend_diagnostic_omits_request_and_redacts_key(self):
+        from pydantic import SecretStr
+        error=SimpleNamespace(status_code=500,body={'error':'unknown backend failure test-SECRET'})
+        model=SimpleNamespace(model_name='mock',openai_api_key=SecretStr('test-SECRET'))
+        with tempfile.TemporaryDirectory() as directory:
+            path=reports.save_service_error(error,'Q4.2',model,28000,directory=directory)
+            record=json.loads(path.read_text())
+            self.assertEqual(path.stat().st_mode&0o777,0o600)
+            self.assertFalse(record['request_messages_copied'])
+            self.assertNotIn('test-SECRET',path.read_text())
+            self.assertNotIn('patient_summary',record)
+            self.assertNotIn('messages',record)
+            self.assertIn('unknown backend failure',record['backend_error_body'])
 
     def test_synthetic_probe_records_server_reason_and_redacts_api_key(self):
         def handler(request):return httpx.Response(500,json={'error':'llama runner terminated: test-SECRET'})
@@ -134,7 +176,7 @@ class ServiceRecoveryTests(unittest.TestCase):
         self.assertNotIn('test-SECRET',json.dumps(result)+''.join(logs))
         self.assertIn('[REDACTED]',json.dumps(result))
 
-    def test_151522c_checkpoint_can_recover_after_q31_without_repeating_it(self):
+    def test_e74e14c_checkpoint_can_recover_after_q41_without_repeating_it(self):
         class Model:
             model_name='service-contract-test'
             calls=[]
@@ -150,7 +192,7 @@ class ServiceRecoveryTests(unittest.TestCase):
                'PineBioML/report/checkpoints.py','PineBioML/report/questions_20261215.json',
                'PineBioML/report/reviewed_references.json','PineBioML/clinical.py','PineBioML/model/llm_factory.py']
         code={p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in paths}
-        code['PineBioML/report/clinical_report.py']='7414536d7d7079f48022b5df6c585a9830008e7b0867ce182e78a13e50c3f114'
+        code['PineBioML/report/clinical_report.py']='c64f88d8804517a976d39f1608e1cc78bf02cca6e12aab6870fb361fc627b187'
         code['PineBioML/report/checkpoints.py']='aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'
         config={key:str(getattr(model,key,None)) for key in ['model_name','openai_api_base','temperature','max_tokens']}
         config['client_type']=type(model).__module__+'.'+type(model).__qualname__
@@ -159,12 +201,13 @@ class ServiceRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'checkpoint.json'
             report=reports.generate_report(58,'2026-02-11',dataset=dataset,llm=model,retriever=lambda _:sources,checkpoint_path=path)
-            saved={cat:report['blocks'][cat] for cat in list(reports.QUESTIONS)[:7]}
+            saved={cat:report['blocks'][cat] for cat in list(reports.QUESTIONS)[:9]}
             save_checkpoint(path,fingerprint,saved);model.calls=[]
             result=reports.generate_report(58,'2026-02-11',dataset=dataset,llm=model,retriever=lambda _:sources,checkpoint_path=path,resume=True)
             self.assertEqual(len(result['blocks']),18)
             self.assertNotIn(reports.QUESTIONS['Q3.1']['question'],model.calls)
-            self.assertEqual(model.calls[0],reports.QUESTIONS['Q3.2']['question'])
+            self.assertNotIn(reports.QUESTIONS['Q4.1']['question'],model.calls)
+            self.assertEqual(model.calls[0],reports.QUESTIONS['Q4.2']['question'])
 
 
 if __name__=='__main__':unittest.main()
