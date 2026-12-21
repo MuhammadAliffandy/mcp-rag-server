@@ -27,6 +27,7 @@ TEST_MODULES = [
     'tests.test_native_ollama_report',
     'tests.test_supervised_recovery',
     'tests.test_report_output_budget',
+    'tests.test_private_ollama',
 ]
 
 

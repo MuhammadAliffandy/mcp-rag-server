@@ -178,6 +178,7 @@ Colonosense Revision/
 clinical_reports/
 chroma_db_20260501/
 tmp/
+runtime_ollama/
 !PineBioML/report/questions_20261215.json
 
 # Track only the current revision workbook and STRIDE-III reference.

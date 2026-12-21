@@ -14,6 +14,7 @@ class NativeOllamaReportModel:
         for key in ['model_name','openai_api_base','temperature','max_tokens','openai_api_key']:
             setattr(self,key,getattr(configured_model,key,None))
         self.previous_client_type=type(configured_model).__module__+'.'+type(configured_model).__qualname__
+        self.inference_base_url=self.openai_api_base
         self.timeout=getattr(configured_model,'request_timeout',300)
         self.num_ctx=num_ctx;self.num_batch=num_batch;self.response_format=None
 
@@ -28,6 +29,7 @@ class NativeOllamaReportModel:
         return result
 
     def invoke(self,messages):
+        if str(self.inference_base_url)!=str(self.openai_api_base):self.runtime_profile()
         wire=[]
         for role,content in messages:
             role={'human':'user','ai':'assistant'}.get(role,role)
@@ -48,7 +50,7 @@ class NativeOllamaReportModel:
                 payload['format']=self.response_format['json_schema']['schema']
             elif self.response_format.get('type')=='json_object':payload['format']='json'
             else:raise ValueError('Unsupported native response format')
-        endpoint=str(self.openai_api_base).rstrip('/').removesuffix('/v1')+'/api/chat'
+        endpoint=str(self.inference_base_url).rstrip('/').removesuffix('/v1')+'/api/chat'
         with httpx.Client(timeout=self.timeout) as client:
             response=client.post(endpoint,json=payload)
             response.raise_for_status()
@@ -63,6 +65,14 @@ class NativeOllamaReportModel:
         return SimpleNamespace(content=data['message']['content'],response_metadata=metadata)
 
     def runtime_profile(self):
+        profile=self.checkpoint_reference_profile()
+        if str(self.inference_base_url)!=str(self.openai_api_base):
+            if not getattr(self,'endpoint_identity_sha256',None):raise ValueError('Unverified inference endpoint')
+            profile.update(inference_endpoint=self.inference_base_url,model_identity_sha256=self.endpoint_identity_sha256,
+                           inference_server_version=getattr(self,'inference_server_version',None))
+        return profile
+
+    def checkpoint_reference_profile(self):
         return dict(transport='ollama_native',model=self.model_name,context_min=self.num_ctx,
                     context_max=65536,prompt_batch=self.num_batch,output_tokens=self.max_tokens)
 

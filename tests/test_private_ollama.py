@@ -1,0 +1,205 @@
+"""Rootless isolation, model identity gates and preserved checkpoint migration."""
+import copy
+import hashlib
+import io
+import json
+from pathlib import Path
+import tarfile
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import httpx
+from langchain_openai import ChatOpenAI
+from PineBioML.clinical import ClinicalDataset, ROOT
+from PineBioML.model.ollama_identity import model_identity, model_parameters, bind_verified_endpoint
+from PineBioML.model.ollama_report import NativeOllamaReportModel
+from PineBioML.report import clinical_report as reports
+from PineBioML.report.checkpoints import digest, save_checkpoint
+import private_ollama_reports as private
+from tests.test_evidence_source_slots import four_sources
+
+
+def metadata(digest='a'*64,path=None):
+    return dict(modelfile='FROM '+str(path or '/root/models/blobs/sha256-'+digest),
+                template='Software model template.',system='',parameters='stop "<|eot_id|>"\nstop "\\n"',license='Fixture.')
+
+
+class PrivateRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        patcher=patch('private_ollama_reports.log')
+        patcher.start();self.addCleanup(patcher.stop)
+
+    def base(self):
+        return ChatOpenAI(model='llama3.1',api_key='ollama',base_url='http://reference.invalid/v1',
+                          temperature=0,max_tokens=2500,max_retries=0,timeout=300)
+
+    def test_identity_preserves_escaped_stop_tokens_and_rejects_changes(self):
+        self.assertEqual(model_parameters('stop "\\n"\nstop "true"\nnum_ctx 32768'),
+                         dict(stop=['\n','true'],num_ctx=32768))
+        original=NativeOllamaReportModel(self.base());reference=metadata()
+        isolated=bind_verified_endpoint(original,'http://127.0.0.1:11435/v1',reference,reference,private.VERSION)
+        self.assertEqual(original.inference_base_url,original.openai_api_base)
+        self.assertEqual(isolated.openai_api_base,original.openai_api_base)
+        self.assertEqual(isolated.runtime_profile()['inference_endpoint'],'http://127.0.0.1:11435/v1')
+        for field in ['modelfile','template','system','parameters']:
+            changed=copy.deepcopy(reference)
+            changed[field]=('FROM /blobs/sha256-'+'b'*64) if field=='modelfile' else changed[field]+' changed'
+            with self.subTest(field=field),self.assertRaises(ValueError):
+                bind_verified_endpoint(original,'http://127.0.0.1:11435/v1',reference,changed)
+        with self.assertRaises(ValueError):bind_verified_endpoint(original,'http://remote.invalid',reference,reference)
+        for directive in ['ADAPTER /private/adapter','MESSAGE user hidden conversation']:
+            unsupported={**reference,'modelfile':reference['modelfile']+'\n'+directive}
+            with self.assertRaises(ValueError):model_identity(unsupported)
+
+    def test_archive_rejects_parent_traversal_and_external_symlink(self):
+        for kind in ['parent','link']:
+            data=io.BytesIO()
+            with tarfile.open(fileobj=data,mode='w') as archive:
+                entry=tarfile.TarInfo('../outside' if kind=='parent' else 'bin/link')
+                if kind=='link':entry.type=tarfile.SYMTYPE;entry.linkname='../../outside'
+                archive.addfile(entry)
+            data.seek(0)
+            with tempfile.TemporaryDirectory() as directory,tarfile.open(fileobj=data,mode='r:') as archive:
+                with self.assertRaises(ValueError):private.extract_members(archive,directory)
+
+    def test_archive_extracts_private_binary_and_strips_special_permissions(self):
+        data=io.BytesIO()
+        with tarfile.open(fileobj=data,mode='w') as archive:
+            entry=tarfile.TarInfo('bin/ollama');entry.size=4;entry.mode=0o4755
+            archive.addfile(entry,io.BytesIO(b'test'))
+        data.seek(0)
+        with tempfile.TemporaryDirectory() as directory,tarfile.open(fileobj=data,mode='r:') as archive:
+            private.extract_members(archive,directory)
+            path=Path(directory)/'bin/ollama'
+            self.assertEqual(path.read_bytes(),b'test');self.assertEqual(path.stat().st_mode&0o7777,0o755)
+
+    def test_gpu_binding_never_switches_to_another_unapproved_gpu(self):
+        value=SimpleNamespace(stdout='3, GPU-three, 80000, 0\n7, GPU-seven, 80000, 0\n')
+        with patch('private_ollama_reports.subprocess.run',return_value=value):
+            self.assertEqual(private.gpu_device(3)['uuid'],'GPU-three')
+        value.stdout='3, GPU-three, 1000, 100\n7, GPU-seven, 80000, 0\n'
+        with patch('private_ollama_reports.subprocess.run',return_value=value),self.assertRaises(RuntimeError):
+            private.gpu_device(3)
+
+    def test_readable_reference_blob_is_copied_and_imported_without_pull(self):
+        requests=[]
+        with tempfile.TemporaryDirectory() as directory:
+            runtime=Path(directory)/'private';runtime.mkdir()
+            contents=b'Software GGUF fixture';checksum=hashlib.sha256(contents).hexdigest()
+            source=Path(directory)/('sha256-'+checksum);source.write_bytes(contents)
+            reference=metadata(checksum,source)
+            def handler(request):
+                requests.append(request)
+                if request.url.path=='/api/create':return httpx.Response(200,json={'status':'success'})
+                return httpx.Response(200 if len(requests)>1 else 404,json=reference)
+            with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+                result=private.prepare_model(client,'http://private.invalid','llama3.1',reference,runtime)
+            self.assertEqual(model_identity(result),model_identity(reference))
+            self.assertEqual((runtime/'models/blobs'/('sha256-'+checksum)).read_bytes(),contents)
+            self.assertFalse(any(r.url.path=='/api/pull' for r in requests))
+            create=next(json.loads(r.content) for r in requests if r.url.path=='/api/create')
+            self.assertEqual(create['parameters']['stop'],['<|eot_id|>','\n'])
+
+    def test_different_public_weights_stop_before_import_or_report_generation(self):
+        requests=[];reference=metadata();target=metadata('b'*64)
+        def handler(request):
+            requests.append(request)
+            if request.url.path=='/api/pull':return httpx.Response(200,content=b'{"status":"success"}\n')
+            return httpx.Response(404 if len(requests)==1 else 200,json=target)
+        with tempfile.TemporaryDirectory() as directory,httpx.Client(transport=httpx.MockTransport(handler)) as client:
+            with self.assertRaisesRegex(RuntimeError,'different GGUF'):
+                private.prepare_model(client,'http://private.invalid','llama3.1',reference,Path(directory))
+        self.assertFalse(any(r.url.path=='/api/create' for r in requests))
+
+    def test_cached_reference_survives_original_service_outage(self):
+        reference=metadata()
+        with tempfile.TemporaryDirectory() as directory:
+            cache=Path(directory)/'reference.json'
+            with httpx.Client(transport=httpx.MockTransport(lambda r:httpx.Response(200,json=reference))) as client:
+                private.reference_model(client,'http://old.invalid','llama3.1',cache)
+            def offline(request):raise httpx.ConnectError('Original service is offline',request=request)
+            with httpx.Client(transport=httpx.MockTransport(offline)) as client:
+                restored=private.reference_model(client,'http://old.invalid','llama3.1',cache)
+            self.assertEqual(model_identity(restored),model_identity(reference))
+            changed=metadata('b'*64)
+            with httpx.Client(transport=httpx.MockTransport(lambda r:httpx.Response(200,json=changed))) as client:
+                with self.assertRaisesRegex(RuntimeError,'identity changed'):
+                    private.reference_model(client,'http://old.invalid','llama3.1',cache)
+
+    def test_rootless_launcher_uses_only_gpu3_and_stops_its_own_process(self):
+        class Process:
+            pid=12345
+            stopped=False
+            def poll(self):return 0 if self.stopped else None
+            def terminate(self):self.stopped=True
+            def wait(self,timeout):return 0
+        process=Process();reference=metadata();real_client=httpx.Client
+        configured=SimpleNamespace(model_name='llama3.1',openai_api_base='http://reference.invalid/v1',
+                                   temperature=0,max_tokens=2500,openai_api_key=None,request_timeout=300)
+        def handler(request):
+            if request.url.path=='/api/version':return httpx.Response(200,json={'version':private.VERSION})
+            if request.url.path=='/api/ps':return httpx.Response(200,json={'models':[{'size_vram':5*1024**3}]})
+            return httpx.Response(200,json=reference)
+        def client(*args,**kwargs):return real_client(transport=httpx.MockTransport(handler))
+        gpu=dict(index=3,uuid='GPU-authorized-three',free_mib=80000,utilization=0)
+        with tempfile.TemporaryDirectory() as directory,patch.multiple('private_ollama_reports.platform',system=lambda:'Linux',machine=lambda:'x86_64'),\
+             patch('private_ollama_reports.get_llm',return_value=configured),patch.dict('os.environ',{'LLM_PROVIDER':'ollama','SOME_API_KEY':'SECRET'}),\
+             patch('private_ollama_reports.socket.socket'),patch('private_ollama_reports.gpu_device',return_value=gpu),\
+             patch('private_ollama_reports.install_portable',return_value=Path(directory)/'dist/bin/ollama'),\
+             patch('private_ollama_reports.prepare_model',return_value=reference),patch('private_ollama_reports.httpx.Client',side_effect=client),\
+             patch('private_ollama_reports.subprocess.Popen',return_value=process) as popen,\
+             patch('private_ollama_reports.check_service',return_value={'status':'PASS'}) as health,\
+             patch('private_ollama_reports.supervise',return_value={'status':'COMPLETE'}) as supervisor:
+            (Path(directory)/'batch_manifest.json').write_text(json.dumps(dict(entered_date='2026-02-11',model_name='llama3.1')))
+            result=private.run_private(3,runtime_dir=directory,output_dir=directory)
+            self.assertEqual(result['status'],'COMPLETE')
+            environment=popen.call_args.kwargs['env']
+            self.assertEqual(environment['CUDA_VISIBLE_DEVICES'],'GPU-authorized-three')
+            self.assertEqual(environment['OLLAMA_HOST'],'127.0.0.1:11435')
+            self.assertEqual(environment['OLLAMA_NUM_PARALLEL'],'1')
+            self.assertNotIn('SOME_API_KEY',environment)
+            model=supervisor.call_args.kwargs['model']
+            self.assertEqual(model.inference_base_url,'http://127.0.0.1:11435/v1')
+            self.assertEqual(model.openai_api_base,'http://reference.invalid/v1')
+            self.assertTrue(process.stopped)
+            self.assertEqual(health.call_args.args[0].inference_base_url,model.inference_base_url)
+            process.stopped=False;supervisor.side_effect=RuntimeError('Synthetic batch failure')
+            with self.assertRaisesRegex(RuntimeError,'Synthetic batch failure'):
+                private.run_private(3,runtime_dir=directory,output_dir=directory)
+            self.assertTrue(process.stopped)
+
+    def test_verified_private_endpoint_reuses_the_7b_native_checkpoint(self):
+        base=self.base();native=NativeOllamaReportModel(base);reference=metadata()
+        model=bind_verified_endpoint(native,'http://127.0.0.1:11435/v1',reference,reference,private.VERSION)
+        sources=four_sources();dataset=ClinicalDataset();requests=[];real_client=httpx.Client
+        def handler(request):
+            body=json.loads(request.content);requests.append(request)
+            schema=body['format'];evidence=schema['properties']['evidence']
+            slots={k:dict(quote_id=v['properties']['quote_id']['enum'][0],statement='Software test.') for k,v in evidence.get('properties',{}).items()}
+            value=dict(answer=schema['properties']['answer'].get('enum',['Software test.'])[0],rationale='',
+                       evidence=slots if evidence['type']=='object' else [],flags=[])
+            return httpx.Response(200,json={'message':{'content':json.dumps(value)},'done_reason':'stop'})
+        def client(*args,**kwargs):return real_client(transport=httpx.MockTransport(handler))
+        paths=['PineBioML/report/clinical_report.py','PineBioML/report/source_references.py','PineBioML/report/checkpoints.py',
+               'PineBioML/report/questions_20261215.json','PineBioML/report/reviewed_references.json','PineBioML/clinical.py',
+               'PineBioML/model/llm_factory.py','PineBioML/model/ollama_report.py']
+        code={p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in paths}
+        code.update({'PineBioML/report/clinical_report.py':'21f7d88a43d7c8698ce5ad8efee54b4c16411599c9702c8476db63221d9047aa',
+                     'PineBioML/model/ollama_report.py':'f5cdbc76790a2d09a00dec8f5eb14db4b8be55eecdd4aca985f75498c56b5996'})
+        config={k:str(getattr(native,k,None)) for k in ['model_name','openai_api_base','temperature','max_tokens']}
+        config.update(client_type=type(native).__module__+'.'+type(native).__qualname__,runtime_profile=native.checkpoint_reference_profile())
+        old=digest(dict(summary=dataset.summary(2,'2026-02-11'),sources={cat:sources for cat in reports.QUESTIONS},model=config,code=code))
+        with tempfile.TemporaryDirectory() as directory,patch('PineBioML.model.ollama_report.httpx.Client',side_effect=client):
+            path=Path(directory)/'checkpoint.json'
+            result=reports.generate_report(2,'2026-02-11',llm=model,dataset=dataset,retriever=lambda _:sources,checkpoint_path=path)
+            prefix={cat:result['blocks'][cat] for cat in list(reports.QUESTIONS)[:11]}
+            save_checkpoint(path,old,prefix);requests=[]
+            result=reports.generate_report(2,'2026-02-11',llm=model,dataset=dataset,retriever=lambda _:sources,checkpoint_path=path,resume=True)
+            self.assertEqual({cat:result['blocks'][cat] for cat in prefix},prefix)
+            self.assertTrue(all(str(r.url)=='http://127.0.0.1:11435/api/chat' for r in requests))
+            self.assertEqual(result['generation_runtime']['inference_server_version'],private.VERSION)
+
+
+if __name__=='__main__':unittest.main()

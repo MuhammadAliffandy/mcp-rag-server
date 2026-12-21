@@ -747,7 +747,8 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         code_paths = [Path(__file__), Path(__file__).with_name('source_references.py'),
                       Path(__file__).with_name('checkpoints.py'), Path(__file__).with_name('questions_20261215.json'),
                       Path(__file__).with_name('reviewed_references.json'), ROOT/'PineBioML/clinical.py',
-                      ROOT/'PineBioML/model/llm_factory.py', ROOT/'PineBioML/model/ollama_report.py']
+                      ROOT/'PineBioML/model/llm_factory.py', ROOT/'PineBioML/model/ollama_report.py',
+                      ROOT/'PineBioML/model/ollama_identity.py']
         model_config = {key: str(getattr(llm, key, None)) for key in
                         ['model_name', 'openai_api_base', 'temperature', 'max_tokens']}
         model_config['client_type'] = type(llm).__module__ + '.' + type(llm).__qualname__
@@ -755,6 +756,8 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         if native:
             legacy_model_config['client_type']=llm.previous_client_type
             model_config['runtime_profile']=llm.runtime_profile()
+        native_reference_config=dict(model_config)
+        if native:native_reference_config['runtime_profile']=llm.checkpoint_reference_profile()
         code_hashes = {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
         fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config, code=code_hashes))
         # Exact released code pairs only. All semantic inputs and other code must match.
@@ -779,14 +782,22 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
             old_code = {**code_hashes, 'PineBioML/report/clinical_report.py': report_hash,
                         'PineBioML/report/checkpoints.py': checkpoint_hash}
             old_code.pop('PineBioML/model/ollama_report.py',None)
+            old_code.pop('PineBioML/model/ollama_identity.py',None)
             compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=legacy_model_config, code=old_code)))
         # 3e5ffc9 / 4eec4da: checkpoints before per-question output bounds.
         old_native_code={**code_hashes,
                              'PineBioML/report/clinical_report.py':'97e11b1443cc2433f0f356f722b36436ad9d79c2dda1b6b139784e7029bb8d82',
                              'PineBioML/model/ollama_report.py':'3caf2be6d81ed691c99f3023088b03bae16469f3eed5e8d9645a734407b6e8c2',
                              'PineBioML/report/checkpoints.py':'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'}
-        for old_config in ([model_config,legacy_model_config] if native else [model_config]):
+        old_native_code.pop('PineBioML/model/ollama_identity.py',None)
+        for old_config in ([native_reference_config,legacy_model_config] if native else [model_config]):
             compatible_fingerprints.append(digest(dict(summary=s,sources=retrieved,model=old_config,code=old_native_code)))
+        # 7b263e1 / 5ebd635: preserve completed work across verified server isolation.
+        prior_output_code={**old_native_code,
+                           'PineBioML/report/clinical_report.py':'21f7d88a43d7c8698ce5ad8efee54b4c16411599c9702c8476db63221d9047aa',
+                           'PineBioML/model/ollama_report.py':'f5cdbc76790a2d09a00dec8f5eb14db4b8be55eecdd4aca985f75498c56b5996'}
+        for old_config in ([native_reference_config,legacy_model_config] if native else [model_config]):
+            compatible_fingerprints.append(digest(dict(summary=s,sources=retrieved,model=old_config,code=prior_output_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
                                      compatible_fingerprints=compatible_fingerprints) if resume else {}

@@ -93,7 +93,7 @@ def probe_four_source_schema(model,progress):
 def reload_local_ollama(model):
     """Unload only the configured model; the following probe loads it again."""
     import httpx
-    parsed=urlsplit(str(getattr(model,'openai_api_base','')))
+    parsed=urlsplit(str(getattr(model,'inference_base_url',None) or getattr(model,'openai_api_base','')))
     if (os.getenv('LLM_PROVIDER','openai').strip().lower()!='ollama'
             or parsed.hostname not in {'localhost','127.0.0.1','::1'}
             or parsed.username or parsed.password):
