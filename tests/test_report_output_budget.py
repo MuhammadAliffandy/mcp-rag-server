@@ -12,6 +12,7 @@ import httpx
 from langchain_openai import ChatOpenAI
 from PineBioML.clinical import ROOT, ClinicalDataset
 from PineBioML.model.ollama_report import NativeOllamaReportModel
+from PineBioML.model.ollama_identity import bind_verified_endpoint
 from PineBioML.report import clinical_report as reports
 from PineBioML.report.checkpoints import digest, save_checkpoint
 from tests.test_evidence_source_slots import four_sources, complete_slots
@@ -23,6 +24,60 @@ class OutputBudgetTests(unittest.TestCase):
                        temperature=0,max_tokens=2500,max_retries=0,timeout=300)
         self.model=NativeOllamaReportModel(base)
         self.client_type=httpx.Client;self.requests=[]
+
+    def verified_private(self):
+        metadata = dict(modelfile='FROM /blobs/sha256-' + 'a' * 64)
+        model = bind_verified_endpoint(self.model, 'http://127.0.0.1:11435/v1', metadata, metadata, '0.40.25')
+        model.fixed_context = 32768
+        return model
+
+    def test_private_q44_switches_generation_mode_after_truncation(self):
+        def handler(request):
+            body = json.loads(request.content)
+            self.requests.append(body)
+            if body['format'] != 'json':
+                return self.response(body, truncated=True)
+            value = dict(answer='Software test.', rationale='', evidence=complete_slots(), flags=[])
+            return httpx.Response(200, json=dict(message=dict(content=json.dumps(value)), done_reason='stop'))
+
+        def client(*args, **kwargs):
+            return self.client_type(transport=httpx.MockTransport(handler))
+
+        payload = dict(previous_answers={'Q2.2': 'fixture one', 'Q2.3': 'fixture two', 'Q4.3': 'unrelated'})
+        with patch('PineBioML.model.ollama_report.httpx.Client', side_effect=client), \
+             patch.object(reports, 'save_truncated_output', return_value=Path('private_fixture.json')):
+            result = reports.request_model_output(self.verified_private(), 'Software test.', payload, four_sources(), 'Q4.4')
+        self.assertEqual(len(result['evidence']), 4)
+        self.assertEqual(len(self.requests), 2)
+        first, retry = self.requests
+        self.assertNotIn('maxLength', json.dumps(first['format']))
+        self.assertEqual(first['format']['properties']['evidence']['required'], ['S1', 'S2', 'S3', 'S4'])
+        self.assertEqual(retry['format'], 'json')
+        for request in self.requests:
+            self.assertEqual(request['options']['num_ctx'], 32768)
+            self.assertEqual(request['options']['num_predict'], 4096)
+            self.assertEqual(set(json.loads(request['messages'][1]['content'])['previous_answers']), {'Q2.2', 'Q2.3'})
+
+    def test_private_q44_json_retry_rejects_bad_slots_or_excessive_prose(self):
+        for error in ['length', 'slot']:
+            with self.subTest(error=error):
+                value = dict(answer='Software test.', rationale='', evidence=complete_slots(), flags=[])
+                if error == 'length':
+                    value['evidence']['S2']['statement'] = 'a' * 601
+                else:
+                    value['evidence']['S2']['quote_id'] = 'S1Q1'
+
+                def handler(request):
+                    body = json.loads(request.content)
+                    if body['format'] != 'json':
+                        return self.response(body, truncated=True)
+                    return httpx.Response(200, json=dict(message=dict(content=json.dumps(value)), done_reason='stop'))
+
+                with patch('PineBioML.model.ollama_report.httpx.Client', side_effect=lambda **kw:
+                           self.client_type(transport=httpx.MockTransport(handler))), \
+                     patch.object(reports, 'save_truncated_output', return_value=Path('private_fixture.json')), \
+                     self.assertRaisesRegex(reports.ModelOutputError, 'exceeds 600|different or unknown source'):
+                    reports.request_model_output(self.verified_private(), 'Software test.', {}, four_sources(), 'Q4.4')
 
     def response(self,body,truncated=False):
         schema=body['format'];shape=schema['properties']['evidence']

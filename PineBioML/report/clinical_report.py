@@ -289,6 +289,10 @@ class ModelOutputError(ValueError):
     """Safe report-generation error; never includes raw model/patient text."""
 
 
+class Q44OutputLimitError(ModelOutputError):
+    """Both Q4.4 attempts ran out of output before this report could be completed."""
+
+
 class ModelRequestError(ModelOutputError):
     """Transport failed before an output could be validated."""
 
@@ -346,9 +350,17 @@ def quote_catalogue(passages, category):
     return catalogue
 
 
-def report_response_format(passages, computed_answer=None, category=''):
+def report_response_format(passages, computed_answer=None, category='', *, text_limits=True):
     """The model selects quote IDs; Python supplies source IDs and exact quotations."""
     choices = quote_catalogue(passages, category)
+    def prose(limit, minimum=0):
+        definition = {'type': 'string'}
+        if minimum:
+            definition['minLength'] = minimum
+        if text_limits:
+            definition['maxLength'] = limit
+        return definition
+
     def evidence_variant(quote_ids, years, reviewed=False):
         id_type = {'type': 'string', 'minLength': 1}
         if quote_ids:
@@ -358,7 +370,7 @@ def report_response_format(passages, computed_answer=None, category=''):
             year_type['enum'] = years
         properties = {
             'quote_id': id_type,
-            'statement': {'type': 'string', 'minLength': 1, 'maxLength': 600},
+            'statement': prose(600, minimum=1),
         }
         if not reviewed:
             properties.update(citation={'type': 'string', 'minLength': 1}, year=year_type)
@@ -388,15 +400,15 @@ def report_response_format(passages, computed_answer=None, category=''):
     answer = {'type': 'string', 'minLength': 1}
     if computed_answer is not None:
         answer['enum'] = [computed_answer]
-    else:
+    elif text_limits:
         answer['maxLength'] = 2400 if category=='Q4.4' else 1600
     schema = {
         'type': 'object', 'additionalProperties': False,
         'properties': {
             'answer': answer,
-            'rationale': {'type': 'string', 'maxLength': 600},
+            'rationale': prose(600),
             'evidence': evidence_schema,
-            'flags': {'type': 'array', 'maxItems': 8, 'items': {'type': 'string', 'maxLength': 240}},
+            'flags': {'type': 'array', 'maxItems': 8, 'items': prose(240)},
         },
         'required': ['answer', 'rationale', 'evidence', 'flags'],
     }
@@ -589,10 +601,18 @@ def request_model_output(llm, instructions, payload, passages, category, progres
     catalogue = quote_catalogue(passages, category)
     if any(not any(choice['source_id'] == p['source_id'] for choice in catalogue.values()) for p in passages):
         raise ModelOutputError(f'{category}: a retrieved passage has no usable quotation. No report was exported.')
-    response_format = report_response_format(passages, payload.get('computed_answer'), category)
+    from PineBioML.model.ollama_report import NativeOllamaReportModel
+    reviewed_slots = bool(passages) and all(reviewed_reference(p) for p in passages)
+    compact_q44 = (category == 'Q4.4' and reviewed_slots and isinstance(llm, NativeOllamaReportModel)
+                   and llm.uses_server_context_guard())
+    response_format = report_response_format(passages, payload.get('computed_answer'), category,
+                                             text_limits=not compact_q44)
     wire_payload = dict(payload)
     wire_payload['retrieved_passages'] = model_source_context(passages, catalogue)
-    if passages and all(reviewed_reference(p) for p in passages):
+    if compact_q44 and 'previous_answers' in payload:
+        wire_payload['previous_answers'] = {key: answer for key, answer in payload['previous_answers'].items()
+                                            if key in {'Q2.2', 'Q2.3'}}
+    if reviewed_slots:
         instructions += ('\nEVIDENCE TRANSPORT CONTRACT: evidence is an OBJECT, not an array. '
                          'It must have exactly one required property per source: '
                          + ', '.join(f'S{i}' for i in range(1, len(passages)+1))
@@ -615,14 +635,22 @@ def request_model_output(llm, instructions, payload, passages, category, progres
     instructions += ('\nWrite concise, completed prose. Rationale: one or two sentences, at most 600 characters. '
                      'Each evidence statement: one focused recommendation, at most 600 characters; '
                      'do not copy full passages or repeat source text. Flags: at most eight short items, '
-                     'each at most 240 characters. Follow all string limits in the schema.')
+                     'each at most 240 characters. '
+                     + ('Follow these character limits.' if compact_q44 else 'Follow all string limits in the schema.'))
     if category=='Q4.4':
         instructions += (' Group infection screening, vaccinations and their timing compactly in the answer '
                          '(at most 2400 characters). State that vaccination history and serology results are unavailable; '
                          'do not assume immunity or prior vaccination.')
+    if compact_q44:
+        instructions += (' Keep the answer to two compact paragraphs covering tests, vaccines and timing. '
+                         'Use one short statement per source and flags only for remaining uncertainties. '
+                         'Finish the JSON object immediately after the flags array.')
     instructions += ('\nREQUIRED JSON SCHEMA (use these exact property names, not headings or labels):\n'
                      + json.dumps(response_format['json_schema']['schema'], ensure_ascii=False))
     correction = ''
+    first_attempt_truncated = False
+    if compact_q44:
+        emit('Q4.4: using a compact generation schema with Python character limits')
     for attempt in range(1, 3):
         human = json.dumps(wire_payload, ensure_ascii=False)
         emit(f'{category}: model request {attempt}/2 started; input {len(instructions + correction) + len(human)} characters'
@@ -681,7 +709,10 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                 if output_budget is not None:details.append(f'budget={output_budget}')
                 if type(metadata.get('eval_count')) is int:details.append(f'generated={metadata["eval_count"]}')
                 raise ValueError('Model response hit the output token limit'+(' ('+', '.join(details)+')' if details else ''))
-            decoded = flatten_evidence_slots(parse_model_json(content), catalogue)
+            decoded = parse_model_json(content)
+            if compact_q44 and (not isinstance(decoded, dict) or not isinstance(decoded.get('evidence'), dict)):
+                raise ValueError('Q4.4 evidence must be keyed by the required source slots')
+            decoded = flatten_evidence_slots(decoded, catalogue)
             entries = decoded.get('evidence', []) if isinstance(decoded, dict) else []
             for entry in entries if isinstance(entries, list) else []:
                 if not isinstance(entry, dict):
@@ -692,6 +723,8 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                     raise ValueError('Reviewed source evidence accepts only quote_id and statement; bibliographic fields are supplied by code')
             parsed = resolve_evidence_selections(decoded, catalogue)
             validated = validate_model_output(parsed, passages)
+            if compact_q44:
+                validate_q44_lengths(parsed)
             if (any(validated[key] != parsed[key] for key in ['answer','rationale','flags'])
                     or any(a['statement'] != b['statement'] for a,b in zip(validated['evidence'],parsed['evidence']))):
                 emit(f'{category}: presentation wrappers normalized; source quotations unchanged')
@@ -701,7 +734,12 @@ def request_model_output(llm, instructions, payload, passages, category, progres
             reason = str(error)
             emit(f'{category}: response rejected: {reason}')
             if attempt == 2:
-                raise ModelOutputError(f'{category}: model output failed validation after 2 attempts: {reason}. No report was exported.') from None
+                error_type = Q44OutputLimitError if compact_q44 and first_attempt_truncated and truncated else ModelOutputError
+                raise error_type(f'{category}: model output failed validation after 2 attempts: {reason}. No report was exported.') from None
+            first_attempt_truncated = truncated
+            if compact_q44:
+                model = llm.bind(response_format={'type': 'json_object'}, max_tokens=4096)
+                emit('Q4.4: retrying with Ollama JSON mode and the same Python evidence checks')
             correction = ('\nYour previous response failed validation: ' + reason
                           + '. Return exactly answer, rationale, evidence and flags. '
                             'Follow each source required_evidence_fields and its exact schema branch. '
@@ -712,10 +750,20 @@ def request_model_output(llm, instructions, payload, passages, category, progres
             if truncated:
                 correction += (' Your response was cut off. Rewrite the whole JSON more concisely within the schema limits. '
                                'Do not continue the partial JSON; do not repeat recommendations or add explanation outside JSON.')
-            if passages and all(reviewed_reference(p) for p in passages):
+            if reviewed_slots:
                 correction += (' evidence must be an object with all required source slots, not an array. '
                                'Return one property per slot, using only that slot\'s quote IDs: '
                                + ', '.join(f'S{i}' for i in range(1, len(passages)+1)) + '.')
+
+
+def validate_q44_lengths(result):
+    flags = result['flags']
+    if len(result['answer']) > 2400 or len(result['rationale']) > 600:
+        raise ValueError('Q4.4 answer or rationale exceeds the character limit')
+    if any(len(entry['statement']) > 600 for entry in result['evidence']):
+        raise ValueError('Q4.4 evidence statement exceeds 600 characters')
+    if len(flags) > 8 or any(len(flag) > 240 for flag in flags):
+        raise ValueError('Q4.4 flags exceed the count or character limit')
 
 
 
@@ -822,6 +870,11 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
                 old_configs.append(dict(model_config, runtime_profile=larger_profile))
         for old_config in old_configs:
             compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=old_config, code=larger_context_code)))
+        # 16a1adc: retain the validated prefixes created by the private 32k batch.
+        previous_report_code = {**code_hashes, 'PineBioML/report/clinical_report.py':
+                                '684aa2dd463c3a5f161af7800fd4b9ddb19f36c744c39a586032f9dc5c548b49'}
+        compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=model_config,
+                                                   code=previous_report_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
                                      compatible_fingerprints=compatible_fingerprints) if resume else {}

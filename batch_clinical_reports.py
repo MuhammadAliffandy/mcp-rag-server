@@ -14,7 +14,8 @@ import zipfile
 
 from PineBioML.clinical import ClinicalDataset, ClinicalDataError
 from PineBioML.report.clinical_report import (
-    QUESTIONS, ModelOutputError, ModelRequestError, ModelServiceError, generate_report, export_docx, retrieve,
+    QUESTIONS, ModelOutputError, ModelRequestError, ModelServiceError, Q44OutputLimitError,
+    generate_report, export_docx, retrieve,
 )
 from PineBioML.report.source_references import preflight_references
 from PineBioML.report.checkpoints import digest
@@ -291,8 +292,12 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
             except ModelOutputError as error:
                 consecutive_request_failures=0
                 reason=str(error)
-                consecutive_validation_failures=consecutive_validation_failures+1 if reason==last_validation_error else 1
-                last_validation_error=reason
+                if isinstance(error, Q44OutputLimitError):
+                    consecutive_validation_failures = 0
+                    last_validation_error = None
+                else:
+                    consecutive_validation_failures=consecutive_validation_failures+1 if reason==last_validation_error else 1
+                    last_validation_error=reason
                 row.update(status='FAILED_VALIDATION',error_type=type(error).__name__,error=str(error))
                 log_progress('FAILED_VALIDATION: '+str(error))
             except Exception as error:

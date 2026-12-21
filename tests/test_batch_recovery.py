@@ -139,6 +139,24 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(calls,[1,2,3])
             self.assertEqual(result['counts']['pending'],2)
 
+    def test_q44_output_limits_keep_those_reports_failed_and_batch_continues(self):
+        dataset = FakeDataset()
+        dataset.patient_count = 5
+        calls = []
+
+        def generate(pid, *args, **kwargs):
+            calls.append(pid)
+            if pid <= 3:
+                raise reports.Q44OutputLimitError('Q4.4: hit output limit twice')
+            return report(pid, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_batch('2026-02-11', output_dir=directory, dataset=dataset, retriever=lambda _: [],
+                               model_factory=object, generator=generate, progress=lambda _: None)
+            self.assertEqual(calls, [1, 2, 3, 4, 5])
+            self.assertEqual(result['status'], 'COMPLETE_WITH_FAILURES')
+            self.assertEqual(result['counts'], dict(requested=5, succeeded=2, failed=3, pending=0))
+
     def test_manifest_history_and_status_inspection_do_not_call_models(self):
         with tempfile.TemporaryDirectory() as directory:
             output=Path(directory)

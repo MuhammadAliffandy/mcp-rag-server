@@ -306,6 +306,21 @@ class PrivateRuntimeTests(unittest.TestCase):
             save_checkpoint(path,earlier_fixed,prefix)
             result=reports.generate_report(2,'2026-02-11',llm=model,dataset=dataset,retriever=lambda _:sources,checkpoint_path=path,resume=True)
             self.assertEqual({cat:result['blocks'][cat] for cat in prefix},prefix)
+            previous_code = {**code,
+                             'PineBioML/report/clinical_report.py': '684aa2dd463c3a5f161af7800fd4b9ddb19f36c744c39a586032f9dc5c548b49',
+                             'PineBioML/model/ollama_report.py': hashlib.sha256((ROOT/'PineBioML/model/ollama_report.py').read_bytes()).hexdigest(),
+                             'PineBioML/model/ollama_identity.py': old_private_code['PineBioML/model/ollama_identity.py']}
+            previous_fingerprint = digest(dict(summary=dataset.summary(2, '2026-02-11'),
+                                               sources={cat: sources for cat in reports.QUESTIONS},
+                                               model=dict(config, runtime_profile=model.runtime_profile()),
+                                               code=previous_code))
+            save_checkpoint(path, previous_fingerprint, prefix)
+            requests.clear()
+            result = reports.generate_report(2, '2026-02-11', llm=model, dataset=dataset,
+                                             retriever=lambda _: sources, checkpoint_path=path, resume=True)
+            self.assertEqual({cat: result['blocks'][cat] for cat in prefix}, prefix)
+            first_request = json.loads(requests[0].content)
+            self.assertEqual(json.loads(first_request['messages'][1]['content'])['question'], reports.QUESTIONS['Q4.4'])
 
 
 if __name__=='__main__':unittest.main()
