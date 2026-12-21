@@ -487,6 +487,7 @@ def model_source_context(passages, catalogue):
 
 
 def request_failure_kind(error):
+    if isinstance(error,ModelServiceError):return 'server'
     if isinstance(error, TimeoutError):
         return 'timeout'
     try:
@@ -548,7 +549,7 @@ def service_error_details(error):
     reason='unclassified'
     if 'out of memory' in body or 'unable to allocate' in body or 'requires more system memory' in body:
         reason='out_of_memory'
-    elif 'runner' in body and any(word in body for word in ['terminated','crashed','failed','killed','stopped']):
+    elif ('runner' in body or 'llama-server' in body) and any(word in body for word in ['terminated','crashed','failed','killed','stopped']):
         reason='runner_failed'
     elif 'unexpected eof' in body or 'connection reset by peer' in body or 'broken pipe' in body:
         reason='backend_connection_lost'
@@ -638,6 +639,8 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                 worker.join(timeout=1)
         content = response.content
         metadata = getattr(response, 'response_metadata', {}) or {}
+        if metadata.get('request_context_tokens'):
+            emit(f'{category}: native Ollama context {metadata["request_context_tokens"]}; prompt batch {metadata["request_prompt_batch"]}')
         truncated = metadata.get('finish_reason') == 'length' or metadata.get('done_reason') == 'length'
         emit(f'{category}: model response received after {time.monotonic()-started:.1f}s')
         try:
@@ -697,6 +700,8 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         llm=get_llm(temperature=0,max_tokens=2500,timeout_seconds=model_timeout_seconds,max_retries=0)
         emit(f'Model: {llm.model_name}; response timeout: {model_timeout_seconds:g}s; SDK transport retries: 0')
     blocks={}
+    from PineBioML.model.ollama_report import NativeOllamaReportModel
+    native=isinstance(llm,NativeOllamaReportModel)
     fingerprint = None
     if checkpoint_path is not None:
         if not require_reviewed:
@@ -704,10 +709,14 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         code_paths = [Path(__file__), Path(__file__).with_name('source_references.py'),
                       Path(__file__).with_name('checkpoints.py'), Path(__file__).with_name('questions_20261215.json'),
                       Path(__file__).with_name('reviewed_references.json'), ROOT/'PineBioML/clinical.py',
-                      ROOT/'PineBioML/model/llm_factory.py']
+                      ROOT/'PineBioML/model/llm_factory.py', ROOT/'PineBioML/model/ollama_report.py']
         model_config = {key: str(getattr(llm, key, None)) for key in
                         ['model_name', 'openai_api_base', 'temperature', 'max_tokens']}
         model_config['client_type'] = type(llm).__module__ + '.' + type(llm).__qualname__
+        legacy_model_config=dict(model_config)
+        if native:
+            legacy_model_config['client_type']=llm.previous_client_type
+            model_config['runtime_profile']=llm.runtime_profile()
         code_hashes = {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
         fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config, code=code_hashes))
         # Exact released code pairs only. All semantic inputs and other code must match.
@@ -725,10 +734,14 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
             # e74e14c: retain Q4.1 and any other completed questions after readiness passed.
             ('c64f88d8804517a976d39f1608e1cc78bf02cca6e12aab6870fb361fc627b187',
              'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
+            # 626bdc9: same configured model/endpoint, opt-in native transport only.
+            ('2db8514cef381a8fcebba9a25480fa9e307615045ce49a90f4085630989e7e24',
+             'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
         ]:
             old_code = {**code_hashes, 'PineBioML/report/clinical_report.py': report_hash,
                         'PineBioML/report/checkpoints.py': checkpoint_hash}
-            compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=model_config, code=old_code)))
+            old_code.pop('PineBioML/model/ollama_report.py',None)
+            compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=legacy_model_config, code=old_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
                                      compatible_fingerprints=compatible_fingerprints) if resume else {}
@@ -786,7 +799,9 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
             except OSError:
                 raise ModelOutputError(f'{cat}: could not write checkpoint; stopping before further model requests') from None
         emit(f'{cat}: completed')
-    return dict(schema_version='2026-12-15',header={k:s[k] for k in ['patient_id','entered_date','index_date','gap_days','age','sex','disease_duration_years','extent']},generated_date=date.today().strftime('%Y/%m/%d'),blocks=blocks)
+    report=dict(schema_version='2026-12-15',header={k:s[k] for k in ['patient_id','entered_date','index_date','gap_days','age','sex','disease_duration_years','extent']},generated_date=date.today().strftime('%Y/%m/%d'),blocks=blocks)
+    if native:report['generation_runtime']=llm.runtime_profile()
+    return report
 
 
 def export_docx(report,path):

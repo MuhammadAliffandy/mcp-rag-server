@@ -240,6 +240,9 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
         progress(f'Model setup failed ({type(error).__name__}). See {manifest_path}')
         return manifest
     manifest['status']='RUNNING';manifest['model_name']=str(getattr(model,'model_name','configured-model'))
+    if hasattr(model,'runtime_profile'):
+        manifest['generation_runtime']=model.runtime_profile()
+        progress('Runtime profile: '+json.dumps(manifest['generation_runtime']))
     persist(manifest,manifest_path)
     progress(f'Shared model: {manifest["model_name"]}; response timeout {timeout_seconds:g}s; sequential report generation.')
     consecutive_request_failures=0
@@ -338,15 +341,23 @@ def main():
     parser.add_argument('--timeout-seconds',type=float,default=300)
     parser.add_argument('--preflight-only',action='store_true')
     parser.add_argument('--retry-failed',action='store_true',help='Retry only failed rows from a matching manifest; retain verified SUCCESS outputs')
+    parser.add_argument('--native-ollama',action='store_true',help='Use Ollama native API with explicit bounded context and prompt batch')
     parser.add_argument('--fresh',action='store_true',help='Start new question checkpoints instead of resuming')
     args=parser.parse_args()
     if args.retry_failed and args.fresh:parser.error('--retry-failed cannot be combined with --fresh')
     try:
         output=args.output_dir or Path('clinical_reports')/('batch_'+args.entered_date)
+        model_factory=None
+        if args.native_ollama:
+            def model_factory():
+                from PineBioML.model.llm_factory import get_llm
+                from PineBioML.model.ollama_report import native_report_model
+                return native_report_model(get_llm(temperature=0,max_tokens=2500,timeout_seconds=args.timeout_seconds,max_retries=0))
         with batch_lock(output):
             manifest=run_batch(args.entered_date,args.start_patient,args.end_patient,output,args.timeout_seconds,
                                resume=not args.fresh,preflight_only=args.preflight_only,
                                retry_failed=args.retry_failed,
+                               model_factory=model_factory,
                                progress=lambda message:print(message,flush=True))
     except BatchAlreadyRunningError:
         parser.exit(2,'Another batch is using this output directory; do not start a duplicate.\n')

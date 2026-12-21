@@ -148,6 +148,7 @@ def gpu_summary():
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--recover',action='store_true',help='After a service failure, unload/reload only the configured local Ollama model once')
+    parser.add_argument('--native-ollama',action='store_true',help='Probe the bounded Ollama-native report runtime')
     parser.add_argument('--output-dir',type=Path,default=Path('clinical_reports'))
     parser.add_argument('--diagnostic',type=Path,default=Path('eval_results/service_check/latest.json'))
     args=parser.parse_args()
@@ -156,6 +157,10 @@ def main():
         with batch_lock(args.output_dir):
             from PineBioML.model.llm_factory import get_llm
             model=get_llm(temperature=0,max_tokens=2500,timeout_seconds=90,max_retries=0)
+            if args.native_ollama:
+                from PineBioML.model.ollama_report import native_report_model
+                model=native_report_model(model)
+                progress('Runtime profile: '+json.dumps(model.runtime_profile()))
             progress('GPU: '+gpu_summary())
             result=check_service(model,recover=args.recover,progress=progress)
             atomic_json(args.diagnostic,result)
