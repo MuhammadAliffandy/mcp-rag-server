@@ -14,7 +14,7 @@ import zipfile
 
 from PineBioML.clinical import ClinicalDataset, ClinicalDataError
 from PineBioML.report.clinical_report import (
-    QUESTIONS, ModelOutputError, ModelRequestError, generate_report, export_docx, retrieve,
+    QUESTIONS, ModelOutputError, ModelRequestError, ModelServiceError, generate_report, export_docx, retrieve,
 )
 from PineBioML.report.source_references import preflight_references
 from PineBioML.report.checkpoints import digest
@@ -274,6 +274,12 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
                 consecutive_request_failures=0
                 consecutive_validation_failures=0;last_validation_error=None
                 log_progress('SUCCESS: Word and JSON exported; clinical review remains pending.')
+            except ModelServiceError as error:
+                consecutive_request_failures=0
+                consecutive_validation_failures=0;last_validation_error=None
+                row.update(status='FAILED_REQUEST',error_type=type(error).__name__,error=str(error))
+                manifest['status']='PAUSED_MODEL_SERVICE'
+                log_progress('FAILED_REQUEST: '+str(error))
             except ModelRequestError as error:
                 consecutive_request_failures+=1
                 consecutive_validation_failures=0;last_validation_error=None
@@ -293,6 +299,9 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
                 log_progress('FAILED_RUNTIME: '+type(error).__name__)
             finally:
                 row['finished_at']=now();persist(manifest,manifest_path)
+        if manifest['status']=='PAUSED_MODEL_SERVICE':
+            progress('Model API returned an HTTP failure: pausing immediately; remaining patients were not attempted.')
+            break
         if consecutive_request_failures>=3:
             manifest['status']='PAUSED_MODEL_SERVICE'
             progress('Three consecutive model request failures: pausing; remaining patients stay pending for a resumed run.')

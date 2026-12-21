@@ -290,6 +290,10 @@ class ModelRequestError(ModelOutputError):
     """Transport failed before an output could be validated."""
 
 
+class ModelServiceError(ModelRequestError):
+    """The API returned an HTTP failure; pause the batch immediately."""
+
+
 def parse_model_json(content):
     if isinstance(content, list):
         if not all(isinstance(block, dict) and block.get('type') == 'text'
@@ -483,11 +487,13 @@ def request_failure_kind(error):
     if isinstance(error, TimeoutError):
         return 'timeout'
     try:
-        from openai import APITimeoutError, APIConnectionError
+        from openai import APITimeoutError, APIConnectionError, APIStatusError
         if isinstance(error, APITimeoutError):
             return 'timeout'
         if isinstance(error, APIConnectionError):
             return 'connection'
+        if isinstance(error, APIStatusError):
+            return 'server' if error.status_code>=500 else 'http'
     except ImportError:
         pass
     try:
@@ -496,9 +502,32 @@ def request_failure_kind(error):
             return 'timeout'
         if isinstance(error, httpx.TransportError):
             return 'connection'
+        if isinstance(error, httpx.HTTPStatusError):
+            return 'server' if error.response.status_code>=500 else 'http'
     except ImportError:
         pass
     return None
+
+
+def service_error_details(error):
+    """Classify server failures using fixed labels; never expose request/body text."""
+    status=getattr(error,'status_code',None)
+    if status is None:status=getattr(getattr(error,'response',None),'status_code',None)
+    body=str(getattr(error,'body',''))[:20000].lower()
+    reason='unclassified'
+    if 'out of memory' in body or 'unable to allocate' in body or 'requires more system memory' in body:
+        reason='out_of_memory'
+    elif 'runner' in body and any(word in body for word in ['terminated','crashed','failed','killed']):
+        reason='runner_failed'
+    elif ('schema' in body or 'grammar' in body) and any(word in body for word in ['invalid','unsupported','failed']):
+        reason='schema_rejected'
+    elif 'context length' in body or 'context window' in body or 'too many tokens' in body:
+        reason='context_limit'
+    elif status in (401,403):reason='authentication'
+    elif status==404:reason='not_found'
+    elif status==429:reason='rate_limited'
+    elif status==503:reason='unavailable'
+    return dict(status_code=status,reason=reason)
 
 
 def request_model_output(llm, instructions, payload, passages, category, progress=None):
@@ -548,6 +577,14 @@ def request_model_output(llm, instructions, payload, passages, category, progres
             if kind is None:
                 raise
             elapsed = time.monotonic() - started
+            if kind in {'server','http'}:
+                details=service_error_details(error)
+                message=(f'{category}: model service HTTP {details["status_code"]}; reason={details["reason"]}; '
+                         f'after {elapsed:.1f}s. Batch must pause; saved checkpoints remain available.')
+                emit(message)
+                failure=ModelServiceError(message)
+                failure.status_code=details['status_code'];failure.reason=details['reason']
+                raise failure from None
             emit(f'{category}: model {kind} failure after {elapsed:.1f}s; stopping this run')
             raise ModelRequestError(f'{category}: model {kind} failure after {elapsed:.1f}s. '
                                    'No automatic transport retry was made by the report client. '
@@ -639,6 +676,9 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
              '9c476f0d69787611ec63568384b12e00fb29469c0f2a8314fd61113694d3eeec'),
             # efa7177 / e5b0adc: source-footnote fix preserves these saved blocks too.
             ('8675cee932bf2aa034026fb2f11ffe8031401709352f9110487da5b8f75302b1',
+             'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
+            # 151522c: retain questions completed before the model-service failure.
+            ('7414536d7d7079f48022b5df6c585a9830008e7b0867ce182e78a13e50c3f114',
              'aa04b3770e789ac0e019d14bb523935dabc7775217a3440c8adf17e2a12854da'),
         ]:
             old_code = {**code_hashes, 'PineBioML/report/clinical_report.py': report_hash,
