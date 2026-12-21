@@ -212,6 +212,22 @@ def format_source_citation(citation, year, passage):
     return reference['citation'] if reference else ', '.join(parts + [str(year)])
 
 
+def plain_report_text(value, field):
+    """Remove presentation wrappers only; reject placeholders without logging values."""
+    value = re.sub(r'\*\*(\S(?:[^\n]*?\S)?)\*\*', r'\1', value)
+    value = re.sub(r'(?m)^[ \t]{0,3}#{1,6}[ \t]+(?=\S)', '', value)
+    patterns = [
+        ('placeholder', r'\[(?:X|exam|Society, Year|Author, Year)\]'),
+        ('prompt or working-step text', r'STRUCTURED PATIENT ANCHOR|REQUIRED OUTPUT|STEP 1'),
+        ('internal column code', r'bl_mayo|extent=|class='),
+        ('unsupported markdown', r'\*\*|###'),
+    ]
+    for reason, pattern in patterns:
+        if re.search(pattern, value, re.I):
+            raise ValueError(f'Model output contains {reason} in {field}; return plain, completed prose')
+    return value
+
+
 def validate_model_output(result,passages):
     if not isinstance(result, dict):raise ValueError('Model output must be an object')
     if set(result)!={'answer','rationale','evidence','flags'}:raise ValueError('Expected exactly four model fields: answer, rationale, evidence, flags')
@@ -240,8 +256,11 @@ def validate_model_output(result,passages):
         raise ValueError('Every retrieved source must be listed exactly once; missing slots: '
                          + (', '.join(missing) or 'none') + '; repeated slots: '
                          + (', '.join(repeated) or 'none'))
-    text=' '.join([result['answer'],result['rationale'],*result['flags']]+[e['statement'] for e in result['evidence']])
-    if re.search(r'\[(?:X|exam|Society, Year|Author, Year)\]|STRUCTURED PATIENT ANCHOR|REQUIRED OUTPUT|STEP 1|\*\*|###|bl_mayo|extent=|class=',text,re.I):raise ValueError('Model output contains prohibited formatting or placeholders')
+    for key in ['answer', 'rationale']:
+        result[key] = plain_report_text(result[key], key)
+    result['flags'] = [plain_report_text(value, f'flags[{i}]') for i, value in enumerate(result['flags'])]
+    for i, entry in enumerate(result['evidence']):
+        entry['statement'] = plain_report_text(entry['statement'], f'evidence[{i}].statement')
     return result
 
 
@@ -538,7 +557,11 @@ def request_model_output(llm, instructions, payload, passages, category, progres
                 if choice and 'citation' in choice and set(entry) != {'quote_id', 'statement'}:
                     raise ValueError('Reviewed source evidence accepts only quote_id and statement; bibliographic fields are supplied by code')
             parsed = resolve_evidence_selections(decoded, catalogue)
-            return validate_model_output(parsed, passages)
+            validated = validate_model_output(parsed, passages)
+            if (any(validated[key] != parsed[key] for key in ['answer','rationale','flags'])
+                    or any(a['statement'] != b['statement'] for a,b in zip(validated['evidence'],parsed['evidence']))):
+                emit(f'{category}: presentation wrappers normalized; source quotations unchanged')
+            return validated
         except ValueError as error:
             # Only messages produced by our parser/validator enter logs and retry prompts.
             reason = str(error)
@@ -589,10 +612,17 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         model_config = {key: str(getattr(llm, key, None)) for key in
                         ['model_name', 'openai_api_base', 'temperature', 'max_tokens']}
         model_config['client_type'] = type(llm).__module__ + '.' + type(llm).__qualname__
-        fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config,
-                                  code={str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}))
+        code_hashes = {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths}
+        fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config, code=code_hashes))
+        # Exact compatibility with 138ce62/6b3927d, not a general bypass for code changes.
+        # Every current input, source, model option and unchanged code hash still matches.
+        legacy_code = {**code_hashes,
+                       'PineBioML/report/clinical_report.py': '473b41c0950a12f57a43aee72e1b274939d3c0802df8c0ac103d812b3766ae35',
+                       'PineBioML/report/checkpoints.py': '9c476f0d69787611ec63568384b12e00fb29469c0f2a8314fd61113694d3eeec'}
+        legacy_fingerprint = digest(dict(summary=s, sources=retrieved, model=model_config, code=legacy_code))
         try:
-            blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS) if resume else {}
+            blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
+                                     compatible_fingerprints=(legacy_fingerprint,)) if resume else {}
             previous = {}
             for category, block in blocks.items():
                 if (block.get('heading') != f'{category} {QUESTIONS[category]["question"]}'

@@ -9,7 +9,7 @@ import unittest
 from PineBioML.clinical import DATASET, ROOT, ClinicalDataset
 from PineBioML.report.clinical_report import QUESTIONS, fixed_answer, patient_data, validate_model_output
 
-TEST_MODULES = ['tests.test_clinical_revision', 'tests.test_clinical_spec_edges', 'tests.test_revision_evaluator', 'tests.test_report_json_responses', 'tests.test_citation_formats', 'tests.test_source_diagnosis', 'tests.test_reviewed_source_references', 'tests.test_evidence_source_slots', 'tests.test_report_runtime', 'tests.test_batch_reports']
+TEST_MODULES = ['tests.test_clinical_revision', 'tests.test_clinical_spec_edges', 'tests.test_revision_evaluator', 'tests.test_report_json_responses', 'tests.test_citation_formats', 'tests.test_source_diagnosis', 'tests.test_reviewed_source_references', 'tests.test_evidence_source_slots', 'tests.test_report_runtime', 'tests.test_batch_reports', 'tests.test_batch_recovery']
 
 
 def check_report(report, dataset=None, verify_evidence=True):

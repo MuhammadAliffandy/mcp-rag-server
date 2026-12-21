@@ -14,14 +14,14 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
 
 
-def load_checkpoint(path, fingerprint, categories):
+def load_checkpoint(path, fingerprint, categories, compatible_fingerprints=()):
     path = Path(path)
     if not path.exists():
         return {}
     try:
         data = json.loads(path.read_text())
         blocks = data['blocks']
-        if data['version'] != 1 or data['fingerprint'] != fingerprint:
+        if data['version'] != 1 or data['fingerprint'] not in (fingerprint, *compatible_fingerprints):
             raise CheckpointError('Checkpoint does not match the current inputs, sources, model or code; omit --resume to start a new run.')
         if not isinstance(blocks, dict) or list(blocks) != list(categories)[:len(blocks)]:
             raise CheckpointError('Checkpoint question order is invalid; omit --resume to start a new run.')

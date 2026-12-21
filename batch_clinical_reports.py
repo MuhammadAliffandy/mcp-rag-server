@@ -1,7 +1,9 @@
 """Sequential, resumable per-patient report batch for the current UC workbook."""
 import argparse
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 import hashlib
+import fcntl
 import json
 import math
 import os
@@ -17,6 +19,10 @@ from PineBioML.report.source_references import preflight_references
 
 
 FAILURES = {'PREFLIGHT_FAILED', 'FAILED_REQUEST', 'FAILED_VALIDATION', 'FAILED_RUNTIME'}
+
+
+class BatchAlreadyRunningError(ValueError):
+    pass
 
 
 def now():
@@ -48,6 +54,22 @@ def persist(manifest,path):
     atomic_json(path,manifest)
 
 
+@contextmanager
+def batch_lock(output):
+    """Hold a process lock for CLI runs sharing one output directory."""
+    output=Path(output);output.mkdir(parents=True,exist_ok=True)
+    with (output/'batch.lock').open('a+') as stream:
+        try:
+            fcntl.flock(stream,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BatchAlreadyRunningError('Another batch is using this output directory') from None
+        stream.seek(0);stream.truncate();stream.write(str(os.getpid())+'\n');stream.flush()
+        try:
+            yield
+        finally:
+            fcntl.flock(stream,fcntl.LOCK_UN)
+
+
 def export_pair(report,output,stem,exporter):
     paths=[]
     try:
@@ -75,6 +97,12 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
     output=Path(output_dir or Path('clinical_reports')/('batch_'+entered_date))
     output.mkdir(parents=True,exist_ok=True);(output/'logs').mkdir(exist_ok=True)
     manifest_path=output/'batch_manifest.json'
+    if manifest_path.exists():
+        stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        previous=output/'history'/f'batch_manifest_{stamp}.json'
+        # Archive even an unreadable manifest before writing any new run state.
+        previous.parent.mkdir(exist_ok=True)
+        previous.write_bytes(manifest_path.read_bytes())
     manifest=dict(schema_version='2026-12-15',entered_date=entered_date,started_at=now(),
                   status='PREFLIGHT',archive=None,patients=[],clinical_review='PENDING',
                   model_timeout_seconds=timeout_seconds,resume_enabled=resume,
@@ -132,6 +160,7 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
     persist(manifest,manifest_path)
     progress(f'Shared model: {manifest["model_name"]}; response timeout {timeout_seconds:g}s; sequential report generation.')
     consecutive_request_failures=0
+    consecutive_validation_failures=0;last_validation_error=None
     for row in manifest['patients']:
         if row['status']=='PREFLIGHT_FAILED':continue
         pid=row['patient_id'];row.update(status='RUNNING',started_at=now())
@@ -155,17 +184,23 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
                 row.update(status='SUCCESS',report_docx=docx_path.name,report_json=json_path.name,
                            report_sha256=hashlib.sha256(docx_path.read_bytes()).hexdigest())
                 consecutive_request_failures=0
+                consecutive_validation_failures=0;last_validation_error=None
                 log_progress('SUCCESS: Word and JSON exported; clinical review remains pending.')
             except ModelRequestError as error:
                 consecutive_request_failures+=1
+                consecutive_validation_failures=0;last_validation_error=None
                 row.update(status='FAILED_REQUEST',error_type=type(error).__name__,error=str(error))
                 log_progress('FAILED_REQUEST: '+str(error))
             except ModelOutputError as error:
                 consecutive_request_failures=0
+                reason=str(error)
+                consecutive_validation_failures=consecutive_validation_failures+1 if reason==last_validation_error else 1
+                last_validation_error=reason
                 row.update(status='FAILED_VALIDATION',error_type=type(error).__name__,error=str(error))
                 log_progress('FAILED_VALIDATION: '+str(error))
             except Exception as error:
                 consecutive_request_failures=0
+                consecutive_validation_failures=0;last_validation_error=None
                 row.update(status='FAILED_RUNTIME',error_type=type(error).__name__,error='Report generation/export failed; inspect this patient separately.')
                 log_progress('FAILED_RUNTIME: '+type(error).__name__)
             finally:
@@ -174,7 +209,11 @@ def run_batch(entered_date,start_patient=1,end_patient=None,output_dir=None,time
             manifest['status']='PAUSED_MODEL_SERVICE'
             progress('Three consecutive model request failures: pausing; remaining patients stay pending for a resumed run.')
             break
-    if manifest['status']!='PAUSED_MODEL_SERVICE':
+        if consecutive_validation_failures>=3:
+            manifest['status']='PAUSED_REPEATED_VALIDATION'
+            progress('Three consecutive patients failed the same validation: pausing; inspect the manifest before resuming.')
+            break
+    if manifest['status'] not in {'PAUSED_MODEL_SERVICE','PAUSED_REPEATED_VALIDATION'}:
         manifest['status']='COMPLETE' if all(r['status']=='SUCCESS' for r in manifest['patients']) else 'COMPLETE_WITH_FAILURES'
     if manifest['status']=='COMPLETE':
         stamp=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
@@ -204,9 +243,13 @@ def main():
     parser.add_argument('--fresh',action='store_true',help='Start new question checkpoints instead of resuming')
     args=parser.parse_args()
     try:
-        manifest=run_batch(args.entered_date,args.start_patient,args.end_patient,args.output_dir,args.timeout_seconds,
-                           resume=not args.fresh,preflight_only=args.preflight_only,
-                           progress=lambda message:print(message,flush=True))
+        output=args.output_dir or Path('clinical_reports')/('batch_'+args.entered_date)
+        with batch_lock(output):
+            manifest=run_batch(args.entered_date,args.start_patient,args.end_patient,output,args.timeout_seconds,
+                               resume=not args.fresh,preflight_only=args.preflight_only,
+                               progress=lambda message:print(message,flush=True))
+    except BatchAlreadyRunningError:
+        parser.exit(2,'Another batch is using this output directory; do not start a duplicate.\n')
     except (ValueError,OSError) as error:
         parser.exit(2,f'Batch setup failed: {type(error).__name__}. Verify date, range and output path.\n')
     raise SystemExit(0 if manifest['status'] in {'COMPLETE','PREFLIGHT_READY'} else 1)
