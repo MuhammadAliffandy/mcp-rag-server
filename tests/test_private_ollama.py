@@ -31,6 +31,45 @@ class PrivateRuntimeTests(unittest.TestCase):
         patcher=patch('private_ollama_reports.log')
         patcher.start();self.addCleanup(patcher.stop)
 
+    def test_canary_uses_a_checkpoint_copy_and_never_writes_the_batch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            workbook = output / 'fixture.xlsx'
+            workbook.write_bytes(b'workbook fixture')
+            manifest_path = output / 'batch_manifest.json'
+            manifest = dict(schema_version='2026-12-15', entered_date='2026-02-11',
+                            dataset_sha256=private.file_sha(workbook),
+                            patients=[dict(patient_id=1, status='FAILED_VALIDATION')])
+            manifest_path.write_text(json.dumps(manifest))
+            original = output / 'Patient_1_entered_2026-02-11_checkpoint.json'
+            original.write_bytes(b'checkpoint fixture')
+            diagnostic = output / 'output_truncated_fixture.json'
+            diagnostic.write_text(json.dumps(dict(rejected_partial_response='{"answer":"PRIVATE_FIXTURE')))
+            dataset = SimpleNamespace(path=workbook, patient_count=1)
+            model = object()
+
+            def generate(pid, entered_date, **options):
+                copy_path = options['checkpoint_path']
+                self.assertNotEqual(copy_path.parent, output)
+                self.assertEqual(copy_path.read_bytes(), original.read_bytes())
+                self.assertEqual(copy_path.stat().st_mode & 0o777, 0o600)
+                self.assertIs(options['llm'], model)
+                self.assertTrue(options['resume'])
+                copy_path.write_bytes(b'new checkpoint fixture')
+                options['progress'](f'Q4.4: private truncated-output diagnostic saved: {diagnostic}')
+                raise reports.ModelOutputError('Q4.4: output limit')
+
+            with patch.object(private, 'ClinicalDataset', return_value=dataset), \
+                 patch.object(private, 'generate_report', side_effect=generate), \
+                 patch.object(private, 'export_pair') as export, patch.object(private, 'log') as logs:
+                self.assertEqual(private.run_canary(1, output, model), {'status': 'CANARY_FAILED'})
+            export.assert_not_called()
+            self.assertEqual(original.read_bytes(), b'checkpoint fixture')
+            self.assertEqual(json.loads(manifest_path.read_text()), manifest)
+            output_log = '\n'.join(call.args[0] for call in logs.call_args_list)
+            self.assertIn('CANARY OUTPUT LIMIT:', output_log)
+            self.assertNotIn('PRIVATE_FIXTURE', output_log)
+
     def base(self):
         return ChatOpenAI(model='llama3.1',api_key='ollama',base_url='http://reference.invalid/v1',
                           temperature=0,max_tokens=2500,max_retries=0,timeout=300)

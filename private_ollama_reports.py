@@ -12,16 +12,19 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 import httpx
 
-from batch_clinical_reports import atomic_json, batch_lock
+from batch_clinical_reports import FAILURES, atomic_json, batch_lock, export_pair, load_retry_manifest
 from check_report_service import check_service
+from PineBioML.clinical import ClinicalDataset
 from PineBioML.model.llm_factory import get_llm
 from PineBioML.model.ollama_identity import model_identity, bind_verified_endpoint
 from PineBioML.model.ollama_report import native_report_model
-from resume_failed_reports import supervise
+from PineBioML.report.clinical_report import ModelOutputError, QUESTIONS, export_docx, generate_report
+from resume_failed_reports import loaded_code_info, supervise
 
 VERSION='0.40.25'
 PRIVATE_CONTEXT = 32768
@@ -213,7 +216,65 @@ def prepare_model(client,base,name,reference,runtime):
     return actual
 
 
-def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical_reports'):
+def run_canary(patient_id, output_dir, model):
+    """Resume one failed patient from a copy and export only a complete report."""
+    entered_date = '2026-02-11'
+    output = Path(output_dir)
+    dataset = ClinicalDataset()
+    manifest = load_retry_manifest(output / 'batch_manifest.json', entered_date,
+                                   range(1, dataset.patient_count + 1), file_sha(dataset.path))
+    if not 1 <= patient_id <= dataset.patient_count:
+        raise ValueError('Canary patient is outside the anonymous batch range')
+    if manifest['patients'][patient_id - 1]['status'] not in FAILURES:
+        raise ValueError('Choose a failed patient from the saved batch for the canary')
+
+    checkpoint_name = f'Patient_{patient_id}_entered_{entered_date}_checkpoint.json'
+    original = output / checkpoint_name
+    if not original.is_file():
+        raise ValueError('This canary requires a saved checkpoint for the selected patient')
+    canary_dir = Path(tempfile.mkdtemp(prefix=f'patient_{patient_id}_canary_', dir=output))
+    checkpoint = canary_dir / checkpoint_name
+    shutil.copyfile(original, checkpoint)
+    checkpoint.chmod(0o600)
+    log(f'CANARY START patient {patient_id}, commit {loaded_code_info()["git_commit"]}. Output: {canary_dir}')
+
+    def canary_progress(message):
+        log(message)
+        marker = 'private truncated-output diagnostic saved: '
+        if ': ' + marker not in message:
+            return
+        path = Path(message.split(marker, 1)[1])
+        try:
+            record = json.loads(path.read_text())
+            content = record['rejected_partial_response']
+            if not isinstance(content, str):
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        details = dict(characters=len(content), trailing_whitespace=len(content) - len(content.rstrip()))
+        try:
+            details['complete_json_object'] = isinstance(json.loads(content), dict)
+        except json.JSONDecodeError as error:
+            details.update(complete_json_object=False, invalid_json_offset=error.pos)
+        log('CANARY OUTPUT LIMIT: ' + json.dumps(details))
+
+    try:
+        report = generate_report(patient_id, entered_date, llm=model, dataset=dataset, progress=canary_progress,
+                                 checkpoint_path=checkpoint, resume=True)
+    except ModelOutputError as error:
+        log(f'CANARY FAILED: {error}')
+        return {'status': 'CANARY_FAILED'}
+    header = report['header']
+    if (header['patient_id'] != patient_id or header['entered_date'] != entered_date.replace('-', '/')
+            or list(report['blocks']) != list(QUESTIONS)):
+        raise ValueError('Canary report identity or question structure mismatch')
+    stem = f'Patient_{patient_id}_{header["index_date"].replace("/", "-")}'
+    word, _ = export_pair(report, canary_dir, stem, export_docx)
+    log(f'CANARY COMPLETE. Word report: {word}. Clinical review pending.')
+    return {'status': 'COMPLETE'}
+
+
+def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical_reports',canary_patient=None):
     if platform.system()!='Linux' or platform.machine() not in {'x86_64','amd64'}:
         raise ValueError('Portable runtime requires Linux x86_64 on the DGX')
     if type(gpu) is not int or gpu<0 or not 1024<=port<=65535:raise ValueError('Invalid GPU or unprivileged port')
@@ -281,6 +342,8 @@ def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical
             loaded=client.get(base+'/api/ps').json().get('models',[])
         if not any((m.get('size_vram') or 0)>0 for m in loaded):
             raise RuntimeError('Private model did not use GPU; refusing an unintended CPU batch')
+        if canary_patient is not None:
+            return run_canary(canary_patient, output_dir, model)
         return supervise(output_dir=output_dir,model=model,progress=log)
     finally:
         log('Stopping only the private server created by this job; checkpoints, cache and logs retained.')
@@ -300,6 +363,8 @@ def main():
     parser.add_argument('--port',type=int,default=11435)
     parser.add_argument('--runtime-dir',default='runtime_ollama')
     parser.add_argument('--output-dir',default='clinical_reports')
+    parser.add_argument('--canary-patient', type=int,
+                        help='Resume one failed patient from a checkpoint copy and write to a separate directory')
     args=parser.parse_args()
     try:
         with batch_lock(args.output_dir):result=run_private(**vars(args))
