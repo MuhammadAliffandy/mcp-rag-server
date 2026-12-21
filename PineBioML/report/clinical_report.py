@@ -798,6 +798,17 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
                            'PineBioML/model/ollama_report.py':'f5cdbc76790a2d09a00dec8f5eb14db4b8be55eecdd4aca985f75498c56b5996'}
         for old_config in ([native_reference_config,legacy_model_config] if native else [model_config]):
             compatible_fingerprints.append(digest(dict(summary=s,sources=retrieved,model=old_config,code=prior_output_code)))
+        # 83b1dd8 / e9903f3: same validated work before fixed private context.
+        prior_private_code={**code_hashes,
+                            'PineBioML/report/clinical_report.py':'b68cf638ac252cf316e829f50f93f88879f8df07724a52d83480ba76fd1b6f8a',
+                            'PineBioML/model/ollama_report.py':'584f4d799453661377e96627f466a507d6986687920272d92e180cccd4d164c7'}
+        prior_private_config=dict(model_config)
+        if native:
+            old_profile=dict(model_config['runtime_profile'])
+            for key in ['context_policy','context_tokens']:old_profile.pop(key,None)
+            prior_private_config['runtime_profile']=old_profile
+        for old_config in ([prior_private_config,native_reference_config,legacy_model_config] if native else [model_config]):
+            compatible_fingerprints.append(digest(dict(summary=s,sources=retrieved,model=old_config,code=prior_private_code)))
         try:
             blocks = load_checkpoint(checkpoint_path,fingerprint,QUESTIONS,
                                      compatible_fingerprints=compatible_fingerprints) if resume else {}

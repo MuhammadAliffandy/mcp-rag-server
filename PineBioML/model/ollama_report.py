@@ -38,8 +38,11 @@ class NativeOllamaReportModel:
         # Byte count is conservative for Llama's byte-level tokenizer. Include an
         # allowance for the two-message chat template and the entire output budget.
         required=sum(len(m['content'].encode('utf-8')) for m in wire)+(self.max_tokens or 2500)+512
-        context=max(self.num_ctx,math.ceil(required/4096)*4096)
-        if context>65536:
+        fixed=getattr(self,'fixed_context',None)
+        if fixed is not None and (type(fixed) is not int or not self.num_ctx<=fixed<=65536):
+            raise ValueError('Invalid fixed native context')
+        context=fixed if fixed is not None else max(self.num_ctx,math.ceil(required/4096)*4096)
+        if context>65536 or required>context:
             from PineBioML.report.clinical_report import ModelOutputError
             raise ModelOutputError('Report request exceeds the bounded native context; no request sent')
         options=dict(num_ctx=context,num_batch=self.num_batch,num_predict=self.max_tokens or 2500,
@@ -70,6 +73,8 @@ class NativeOllamaReportModel:
             if not getattr(self,'endpoint_identity_sha256',None):raise ValueError('Unverified inference endpoint')
             profile.update(inference_endpoint=self.inference_base_url,model_identity_sha256=self.endpoint_identity_sha256,
                            inference_server_version=getattr(self,'inference_server_version',None))
+        if getattr(self,'fixed_context',None) is not None:
+            profile.update(context_policy='fixed',context_tokens=self.fixed_context)
         return profile
 
     def checkpoint_reference_profile(self):

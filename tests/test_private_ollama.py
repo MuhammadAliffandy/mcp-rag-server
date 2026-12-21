@@ -220,7 +220,7 @@ class PrivateRuntimeTests(unittest.TestCase):
         def client(*args,**kwargs):return real_client(transport=httpx.MockTransport(handler))
         gpu=dict(index=3,uuid='GPU-authorized-three',free_mib=80000,utilization=0)
         with tempfile.TemporaryDirectory() as directory,patch.multiple('private_ollama_reports.platform',system=lambda:'Linux',machine=lambda:'x86_64'),\
-             patch('private_ollama_reports.get_llm',return_value=configured),patch.dict('os.environ',{'LLM_PROVIDER':'ollama','SOME_API_KEY':'SECRET'}),\
+             patch('private_ollama_reports.get_llm',return_value=configured),patch.dict('os.environ',{'LLM_PROVIDER':'ollama','SOME_API_KEY':'SECRET','OLLAMA_KEEP_ALIVE':'0','OLLAMA_LOAD_TIMEOUT':'1s','OLLAMA_DEBUG_LOG_REQUESTS':'true','OLLAMA_LLM_LIBRARY':'unrelated'}),\
              patch('private_ollama_reports.socket.socket'),patch('private_ollama_reports.gpu_device',return_value=gpu),\
              patch('private_ollama_reports.install_portable',return_value=Path(directory)/'dist/bin/ollama'),\
              patch('private_ollama_reports.prepare_model',return_value=reference),patch('private_ollama_reports.httpx.Client',side_effect=client),\
@@ -234,8 +234,14 @@ class PrivateRuntimeTests(unittest.TestCase):
             self.assertEqual(environment['CUDA_VISIBLE_DEVICES'],'GPU-authorized-three')
             self.assertEqual(environment['OLLAMA_HOST'],'127.0.0.1:11435')
             self.assertEqual(environment['OLLAMA_NUM_PARALLEL'],'1')
+            self.assertEqual(environment['OLLAMA_CONTEXT_LENGTH'],'65536')
+            self.assertEqual(environment['OLLAMA_KEEP_ALIVE'],'30m')
+            self.assertEqual(environment['OLLAMA_LOAD_TIMEOUT'],'5m')
+            self.assertEqual(environment['OLLAMA_DEBUG_LOG_REQUESTS'],'false')
+            self.assertNotIn('OLLAMA_LLM_LIBRARY',environment)
             self.assertNotIn('SOME_API_KEY',environment)
             model=supervisor.call_args.kwargs['model']
+            self.assertEqual(model.fixed_context,65536)
             self.assertEqual(model.inference_base_url,'http://127.0.0.1:11435/v1')
             self.assertEqual(model.openai_api_base,'http://reference.invalid/v1')
             self.assertTrue(process.stopped)
@@ -248,6 +254,7 @@ class PrivateRuntimeTests(unittest.TestCase):
     def test_verified_private_endpoint_reuses_the_7b_native_checkpoint(self):
         base=self.base();native=NativeOllamaReportModel(base);reference=metadata()
         model=bind_verified_endpoint(native,'http://127.0.0.1:11435/v1',reference,reference,private.VERSION)
+        model.fixed_context=65536
         sources=four_sources();dataset=ClinicalDataset();requests=[];real_client=httpx.Client
         def handler(request):
             body=json.loads(request.content);requests.append(request)
@@ -275,6 +282,20 @@ class PrivateRuntimeTests(unittest.TestCase):
             self.assertEqual({cat:result['blocks'][cat] for cat in prefix},prefix)
             self.assertTrue(all(str(r.url)=='http://127.0.0.1:11435/api/chat' for r in requests))
             self.assertEqual(result['generation_runtime']['inference_server_version'],private.VERSION)
+            self.assertEqual(result['generation_runtime']['context_tokens'],65536)
+            old_private_code={**code,
+                              'PineBioML/report/clinical_report.py':'b68cf638ac252cf316e829f50f93f88879f8df07724a52d83480ba76fd1b6f8a',
+                              'PineBioML/model/ollama_report.py':'584f4d799453661377e96627f466a507d6986687920272d92e180cccd4d164c7',
+                              'PineBioML/model/ollama_identity.py':hashlib.sha256((ROOT/'PineBioML/model/ollama_identity.py').read_bytes()).hexdigest()}
+            old_profile=dict(model.runtime_profile())
+            for key in ['context_policy','context_tokens']:old_profile.pop(key)
+            old_private_config={**config,'runtime_profile':old_profile}
+            old_private=digest(dict(summary=dataset.summary(2,'2026-02-11'),sources={cat:sources for cat in reports.QUESTIONS},
+                                    model=old_private_config,code=old_private_code))
+            save_checkpoint(path,old_private,prefix);requests=[]
+            result=reports.generate_report(2,'2026-02-11',llm=model,dataset=dataset,retriever=lambda _:sources,checkpoint_path=path,resume=True)
+            self.assertEqual({cat:result['blocks'][cat] for cat in prefix},prefix)
+            self.assertTrue(all(json.loads(r.content)['options']['num_ctx']==65536 for r in requests))
 
 
 if __name__=='__main__':unittest.main()

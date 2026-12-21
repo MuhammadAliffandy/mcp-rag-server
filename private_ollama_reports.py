@@ -231,10 +231,12 @@ def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical
     selected=gpu_device(gpu)
     environment=os.environ.copy()
     for key in list(environment):
-        if any(word in key.upper() for word in ['API_KEY','TOKEN','PASSWORD','SECRET']):environment.pop(key)
+        if key.startswith('OLLAMA_') or any(word in key.upper() for word in ['API_KEY','TOKEN','PASSWORD','SECRET']):environment.pop(key)
     environment.update(OLLAMA_HOST=f'127.0.0.1:{port}',OLLAMA_MODELS=str(runtime/'models'),
                        CUDA_VISIBLE_DEVICES=selected['uuid'],OLLAMA_NUM_PARALLEL='1',
-                       OLLAMA_MAX_LOADED_MODELS='1',OLLAMA_CONTEXT_LENGTH='32768',OLLAMA_DEBUG='false')
+                       OLLAMA_MAX_LOADED_MODELS='1',OLLAMA_CONTEXT_LENGTH='65536',OLLAMA_DEBUG='false',
+                       OLLAMA_KEEP_ALIVE='30m',OLLAMA_LOAD_TIMEOUT='5m',OLLAMA_DEBUG_LOG_REQUESTS='false',
+                       OLLAMA_NO_CLOUD='true')
     bundled_lib=str(binary.parent.parent/'lib/ollama')
     environment['LD_LIBRARY_PATH']=bundled_lib+(':'+environment['LD_LIBRARY_PATH'] if environment.get('LD_LIBRARY_PATH') else '')
     base=f'http://127.0.0.1:{port}';server_log=runtime/'server.log'
@@ -263,9 +265,12 @@ def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical
             actual=prepare_model(client,base,model.model_name,reference,runtime)
             version=client.get(base+'/api/version').json()['version']
         model=bind_verified_endpoint(model,base+'/v1',reference,actual,version)
+        # One context allocation throughout probes and reports. Variable contexts
+        # previously forced a new runner load at the third probe (32768 -> 36864).
+        model.fixed_context=65536
         atomic_json(runtime/'identity_proof.json',dict(model=model.model_name,reference_endpoint=reference_base,
                     private_endpoint=base,model_identity_sha256=model.endpoint_identity_sha256,version=version,gpu=selected))
-        log('Model identity verified; probing the private runtime without patient data.')
+        log('Model identity verified; fixed native context 65536, keep-alive 30m; probing without patient data.')
         gpu_device(gpu)
         if process.poll() is not None:raise RuntimeError('Private server stopped before readiness checks')
         health=check_service(model,recover=False,progress=log)
