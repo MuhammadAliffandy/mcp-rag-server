@@ -38,6 +38,60 @@ def file_sha(path):
     return checksum.hexdigest()
 
 
+def download_portable(archive,max_attempts=8,sleeper=time.sleep):
+    """Retain interrupted bytes, validate Range replies and verify before install."""
+    partial=archive.with_suffix(archive.suffix+'.part')
+    if partial.is_file() and file_sha(partial)==ARCHIVE_SHA256:
+        log('Completed partial archive verified; reusing it without downloading.')
+        partial.replace(archive);return
+    for attempt in range(1,max_attempts+1):
+        offset=partial.stat().st_size if partial.is_file() else 0
+        headers={'Accept-Encoding':'identity','Cache-Control':'no-cache'}
+        if offset:headers['Range']=f'bytes={offset}-'
+        log(f'Portable download attempt {attempt}/{max_attempts}; saved {offset//1024**2} MiB.')
+        try:
+            timeout=httpx.Timeout(300,connect=30,write=30,pool=30)
+            with httpx.Client(follow_redirects=True,timeout=timeout) as client,client.stream('GET',ARCHIVE_URL,headers=headers) as response:
+                if response.status_code==416 and partial.is_file() and file_sha(partial)==ARCHIVE_SHA256:
+                    partial.replace(archive);log('Completed archive verified after interrupted connection.');return
+                response.raise_for_status()
+                total=None
+                if response.status_code==206:
+                    span=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',response.headers.get('Content-Range',''))
+                    if not span or int(span[1])!=offset or not offset<=int(span[2])<int(span[3]):
+                        raise RuntimeError('Invalid download Content-Range; saved partial retained')
+                    total=int(span[3]);mode='ab'
+                elif response.status_code==200:
+                    if offset:log('Server did not accept Range; restarting this response without appending duplicate bytes.')
+                    offset=0;mode='wb'
+                    if response.headers.get('Content-Length'):total=int(response.headers['Content-Length'])
+                else:raise RuntimeError('Unexpected download status; saved partial retained')
+                if response.headers.get('Content-Encoding','identity').lower() not in {'','identity'}:
+                    raise RuntimeError('Encoded archive response cannot be resumed safely')
+                written=offset;reported=offset;last_report=time.monotonic()
+                with partial.open(mode) as output:
+                    for chunk in response.iter_bytes(1024*1024):
+                        output.write(chunk);written+=len(chunk)
+                        if written-reported>=128*1024**2 or time.monotonic()-last_report>=20:
+                            log(f'Portable download: {written//1024**2} MiB');reported=written;last_report=time.monotonic()
+                if total is not None and written!=total:
+                    raise httpx.RemoteProtocolError('Incomplete archive response')
+            break
+        except (httpx.TransportError,httpx.HTTPStatusError) as error:
+            if isinstance(error,httpx.HTTPStatusError) and error.response.status_code not in {408,429,500,502,503,504}:raise
+            saved=partial.stat().st_size if partial.is_file() else 0
+            if attempt==max_attempts:
+                raise RuntimeError(f'Archive download stopped after {attempt} attempts; {saved//1024**2} MiB retained. Rerun the same launcher to resume.') from error
+            delay=min(2**attempt,30)
+            log(f'Portable download interrupted ({type(error).__name__}); {saved//1024**2} MiB retained; retry in {delay}s.')
+            sleeper(delay)
+    if file_sha(partial)!=ARCHIVE_SHA256:
+        partial.replace(partial.with_suffix(partial.suffix+'.invalid'))
+        raise RuntimeError('Official archive checksum mismatch; rejected file kept as .part.invalid; refusing to execute it')
+    partial.replace(archive)
+    log('Portable archive download complete; official checksum verified.')
+
+
 def extract_members(archive,destination):
     """Keep archive files and link targets inside the private distribution folder."""
     destination=Path(destination).resolve()
@@ -62,16 +116,7 @@ def install_portable(runtime):
     archive=runtime/f'ollama-{VERSION}-linux-amd64.tar.zst'
     if not archive.is_file() or file_sha(archive)!=ARCHIVE_SHA256:
         log(f'Downloading official Ollama {VERSION} Linux AMD64 package (about 1.64 GB).')
-        partial=archive.with_suffix(archive.suffix+'.part');written=0;reported=0;last_report=time.monotonic()
-        with httpx.Client(follow_redirects=True,timeout=60) as client,client.stream('GET',ARCHIVE_URL) as response:
-            response.raise_for_status()
-            with partial.open('wb') as output:
-                for chunk in response.iter_bytes(1024*1024):
-                    output.write(chunk);written+=len(chunk)
-                    if written-reported>=128*1024**2 or time.monotonic()-last_report>=20:
-                        log(f'Portable download: {written//1024**2} MiB');reported=written;last_report=time.monotonic()
-        if file_sha(partial)!=ARCHIVE_SHA256:raise RuntimeError('Official archive checksum mismatch; refusing to execute it')
-        partial.replace(archive)
+        download_portable(archive)
     try:import zstandard
     except ImportError:
         log('Installing required zstandard decompressor into the active Python environment.')

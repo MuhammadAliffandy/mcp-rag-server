@@ -35,6 +35,81 @@ class PrivateRuntimeTests(unittest.TestCase):
         return ChatOpenAI(model='llama3.1',api_key='ollama',base_url='http://reference.invalid/v1',
                           temperature=0,max_tokens=2500,max_retries=0,timeout=300)
 
+    def download_fixture(self,handler,initial=b'',contents=b'archive fixture',attempts=8):
+        real_client=httpx.Client;requests=[]
+        def handle(request):requests.append(request);return handler(request,len(requests))
+        def client(*args,**kwargs):
+            return real_client(*args,**kwargs,transport=httpx.MockTransport(handle))
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'release.tar.zst';partial=path.with_suffix('.zst.part')
+            if initial:partial.write_bytes(initial)
+            with patch('private_ollama_reports.httpx.Client',side_effect=client),\
+                 patch('private_ollama_reports.ARCHIVE_SHA256',hashlib.sha256(contents).hexdigest()),\
+                 patch('private_ollama_reports.time.sleep') as sleeper:
+                private.download_portable(path,max_attempts=attempts,sleeper=sleeper)
+            self.assertEqual(path.read_bytes(),contents)
+            self.assertFalse(partial.exists())
+        return requests
+
+    def test_download_resumes_existing_partial_and_retries_transient_status(self):
+        contents=b'archive fixture'
+        def handler(request,attempt):
+            self.assertEqual(request.headers['Range'],'bytes=7-')
+            self.assertEqual(request.headers['Accept-Encoding'],'identity')
+            if attempt==1:return httpx.Response(503)
+            return httpx.Response(206,headers={'Content-Range':f'bytes 7-{len(contents)-1}/{len(contents)}'},content=contents[7:])
+        self.assertEqual(len(self.download_fixture(handler,initial=contents[:7])),2)
+
+    def test_download_retries_timeout_from_actual_saved_offset(self):
+        contents=b'a'*(1024*1024)+b'end'
+        class Interrupted(httpx.SyncByteStream):
+            def __iter__(self):
+                yield contents[:-3]
+                raise httpx.ReadTimeout('Synthetic inactivity')
+        def handler(request,attempt):
+            if attempt==1:return httpx.Response(200,stream=Interrupted())
+            self.assertEqual(request.headers['Range'],f'bytes={len(contents)-3}-')
+            return httpx.Response(206,headers={'Content-Range':f'bytes {len(contents)-3}-{len(contents)-1}/{len(contents)}'},content=b'end')
+        self.assertEqual(len(self.download_fixture(handler,contents=contents)),2)
+
+    def test_download_range_ignored_restarts_without_duplicating_bytes(self):
+        self.download_fixture(lambda r,n:httpx.Response(200,content=b'archive fixture'),initial=b'archive')
+
+    def test_download_completed_partial_needs_no_network(self):
+        def handler(request,attempt):raise AssertionError('Complete partial must be verified and reused')
+        self.assertEqual(self.download_fixture(handler,initial=b'archive fixture'),[])
+
+    def test_download_bad_range_keeps_original_partial(self):
+        real_client=httpx.Client
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'release';partial=path.with_suffix('.part');partial.write_bytes(b'saved')
+            def client(*args,**kwargs):
+                return real_client(transport=httpx.MockTransport(lambda r:httpx.Response(206,headers={'Content-Range':'bytes 0-2/3'},content=b'bad')))
+            with patch('private_ollama_reports.httpx.Client',side_effect=client),self.assertRaisesRegex(RuntimeError,'Content-Range'):
+                private.download_portable(path)
+            self.assertEqual(partial.read_bytes(),b'saved');self.assertFalse(path.exists())
+
+    def test_download_retry_budget_preserves_bytes_for_next_launch(self):
+        real_client=httpx.Client
+        def fail(request):raise httpx.ReadTimeout('Synthetic outage',request=request)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'release';partial=path.with_suffix('.part');partial.write_bytes(b'saved')
+            with patch('private_ollama_reports.httpx.Client',side_effect=lambda **kw:real_client(transport=httpx.MockTransport(fail))),\
+                 patch('private_ollama_reports.log') as logs,\
+                 self.assertRaisesRegex(RuntimeError,'after 3 attempts'):
+                private.download_portable(path,max_attempts=3,sleeper=lambda _:None)
+            self.assertEqual(partial.read_bytes(),b'saved')
+            self.assertEqual(sum('attempt ' in call.args[0] for call in logs.call_args_list),3)
+
+    def test_download_checksum_mismatch_is_never_promoted_to_archive(self):
+        real_client=httpx.Client
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'release'
+            with patch('private_ollama_reports.httpx.Client',side_effect=lambda **kw:real_client(transport=httpx.MockTransport(lambda r:httpx.Response(200,content=b'corrupt')))),\
+                 self.assertRaisesRegex(RuntimeError,'checksum mismatch'):
+                private.download_portable(path)
+            self.assertFalse(path.exists());self.assertEqual(path.with_suffix('.part.invalid').read_bytes(),b'corrupt')
+
     def test_identity_preserves_escaped_stop_tokens_and_rejects_changes(self):
         self.assertEqual(model_parameters('stop "\\n"\nstop "true"\nnum_ctx 32768'),
                          dict(stop=['\n','true'],num_ctx=32768))
