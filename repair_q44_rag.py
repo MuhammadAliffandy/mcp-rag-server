@@ -28,6 +28,16 @@ TARGETS = frozenset({1, 3, 6, 8, 9, 10, 12, 14, 15, 18, 19, 20, 21, 22, 23, 24, 
                      53, 54, 56, 60, 61, 62})
 ARCHIVE_NAME = 'ColonoSense_2026-02-11_62_reports_RAG_revised_for_clinical_review.zip'
 MISSING_DATA_FLAG = 'Vaccination history and serology results are not recorded.'
+PREVIOUS_REPAIR_CODE = 'a34a2abce61f75a302bf76b0ec39a42adcce7f43743c74a706d27f27ae6cc543'
+PROSE_LIMITS = {'screening': 620, 'vaccination': 620, 'rationale': 320}
+FIELDS = (*PROSE_LIMITS, 'evidence')
+TIMING = re.compile(r'\b(?:before|during|after|baseline|annual\w*|at diagnosis|now|at the next|prior to|when)\b', re.I)
+FIELD_INSTRUCTIONS = {
+    'screening': 'In one or two complete sentences, name the relevant infection screening tests and when to consider them. Use the patient context and the cited guidelines.',
+    'vaccination': 'In one or two complete sentences, name individual vaccine types supported by the excerpts and when to review or give them. Keep eligibility conditional when history is unavailable.',
+    'rationale': 'Write exactly one complete sentence of 45 to 160 characters explaining why the screening or vaccine timing applies to this treatment context. Avoid a list or unsupported claims.',
+    'evidence': 'Select one permitted quote_id per retrieved source. Choose excerpts relevant to the answer and recorded treatment.',
+}
 
 # Retrieve the adult screening and immunisation sections, rather than ranking
 # pregnancy or neonatal papers on the presence of the single word "vaccine".
@@ -102,14 +112,14 @@ def question_format(passages, catalogue):
     props = schema['properties']
     props.pop('answer')
     props.pop('flags')
-    for key, maximum in [('screening', 620), ('vaccination', 620), ('rationale', 320)]:
+    for key, maximum in PROSE_LIMITS.items():
         props[key] = dict(type='string', minLength=12, maxLength=maximum)
     for index, passage in enumerate(passages, 1):
         slot = props['evidence']['properties'][f'S{index}']
         slot['properties'] = {'quote_id': dict(type='string', enum=[key for key, value in catalogue.items()
                                                                    if value['source_id'] == passage['source_id']])}
         slot['required'] = ['quote_id']
-    schema['properties'] = {key: props[key] for key in ('screening', 'vaccination', 'rationale', 'evidence')}
+    schema['properties'] = {key: props[key] for key in FIELDS}
     schema['required'] = list(schema['properties'])
     return response
 
@@ -128,64 +138,157 @@ def build_payload(summary, blocks, passages, catalogue):
 
 
 def complete_prose(value, label, maximum):
-    if not isinstance(value, str) or not 12 <= len(value.strip()) < maximum - 3:
-        raise ValueError(f'{label} is empty, too short, or close to its generation limit')
+    if not isinstance(value, str):
+        raise ValueError(f'{label} is not text')
+    length = len(value.strip())
+    if length < 12:
+        raise ValueError(f'{label} is too short ({length} characters)')
+    if length >= maximum - 3:
+        raise ValueError(f'{label} is too close to its generation limit ({length}/{maximum} characters)')
     value = plain_report_text(value.strip(), label)
     if not re.search(r'[.!?][\u201d"\)]?$', value) or value.endswith('...'):
         raise ValueError(f'{label} must end with a complete sentence')
     return value
 
 
-def validate_response(response_data, passages, catalogue):
-    if not isinstance(response_data, dict) or set(response_data) != {'screening', 'vaccination', 'rationale', 'evidence'}:
-        raise ValueError('Expected four required Q4.4 fields')
-    screening = complete_prose(response_data['screening'], 'Screening', 620)
-    vaccination = complete_prose(response_data['vaccination'], 'Vaccination', 620)
-    rationale = complete_prose(response_data['rationale'], 'Rationale', 320)
-    if not re.search(r'\b(?:hepatitis [abc]|hb[vs]|anti-h\w+|hiv|igra|tuberculin|chest x[ \-–‐‑]?ray|latent tb)\b', screening, re.I):
+def validate_prose_field(field, value):
+    value = complete_prose(value, field.capitalize(), PROSE_LIMITS[field])
+    if field == 'screening' and not re.search(
+            r'\b(?:hepatitis [abc]|hb[vs]|anti-h\w+|hiv|igra|tuberculin|chest x[ \-–‐‑]?ray|latent tb)\b', value, re.I):
         raise ValueError('Name an infection screening test supported by the excerpts')
-    if not re.search(r'\b(?:influenza|pneumococc\w+|hepatitis [ab]|zoster|varicella|mmr|covid|hpv)\b', vaccination, re.I):
+    if field == 'vaccination' and not re.search(
+            r'\b(?:influenza|pneumococc\w+|pcv\d+|ppsv\d+|hepatitis [ab]|hep[ab]|zoster|shingrix|varicella|mmr|covid|sars[- ]cov[- ]2|hpv|rsv|tdap)\b', value, re.I):
         raise ValueError('Name an eligible vaccine supported by the excerpts')
-    if not re.search(r'\b(?:before|during|after|baseline|annual\w*|at diagnosis|now|at the next|prior to|when)\b',
-                     screening + ' ' + vaccination, re.I):
-        raise ValueError('Include when to screen or vaccinate')
-    if not isinstance(response_data['evidence'], dict):
+    return value
+
+
+def evidence_selections(value, catalogue):
+    if not isinstance(value, dict):
         raise ValueError('Use one evidence object per retrieved source')
-    decoded = flatten_evidence_slots(response_data, catalogue)
+    decoded = flatten_evidence_slots({'evidence': value}, catalogue)
     selections = []
     for entry in decoded['evidence']:
         if set(entry) != {'quote_id'}:
             raise ValueError('Evidence accepts only the selected quote ID')
         selections.append(dict(quote_id=entry['quote_id'], statement=catalogue[entry['quote_id']]['quote']))
+    return selections
+
+
+def check_evidence(value, passages, catalogue):
+    selections = evidence_selections(value, catalogue)
+    fixture = dict(answer='Evidence verification.', rationale='', evidence=selections, flags=[])
+    validate_model_output(resolve_evidence_selections(fixture, catalogue), passages)
+
+
+def validate_response(response_data, passages, catalogue):
+    if not isinstance(response_data, dict) or set(response_data) != set(FIELDS):
+        raise ValueError('Expected four required Q4.4 fields')
+    screening, vaccination, rationale = [validate_prose_field(key, response_data[key]) for key in PROSE_LIMITS]
     answer = screening + '\n' + vaccination
+    if not TIMING.search(answer):
+        raise ValueError('Include when to screen or vaccinate')
+    selections = evidence_selections(response_data['evidence'], catalogue)
     canonical = dict(answer=answer, rationale=rationale, evidence=selections, flags=[MISSING_DATA_FLAG])
     return validate_model_output(resolve_evidence_selections(canonical, catalogue), passages)
 
 
-def generate_q44(model, payload, passages, catalogue, progress):
-    schema = question_format(passages, catalogue)
-    model = model.bind(response_format=schema, max_tokens=2500)
-    correction = ''
-    for attempt in range(1, 4):
+def call_model(model, prompt, payload):
+    try:
+        response = model.invoke([('system', prompt), ('human', json.dumps(payload, ensure_ascii=False))])
+    except Exception as error:
+        if request_failure_kind(error) is None:
+            raise
+        raise ModelRequestError(f'Q4.4 model request failed: {type(error).__name__}') from None
+    metadata = getattr(response, 'response_metadata', {}) or {}
+    if metadata.get('done_reason') != 'stop':
+        raise ValueError('Model did not report a normal stop')
+    parsed = parse_model_json(response.content)
+    if not isinstance(parsed, dict):
+        raise ValueError('Expected a JSON object for Q4.4')
+    return parsed
+
+
+def repair_fields(model, payload, draft, passages, catalogue, progress):
+    # Preserve safe fields from the completed object. A one-field grammar gives
+    # Ollama a separate output slot and explicit instruction for each failure.
+    accepted = {}
+    failures = {}
+    for field in FIELDS:
         try:
-            response = model.invoke([('system', INSTRUCTIONS + correction),
-                                     ('human', json.dumps(payload, ensure_ascii=False))])
-        except Exception as error:
-            # Keep request details off stdout, including any backend body.
-            if request_failure_kind(error) is None:
+            if field == 'evidence':
+                check_evidence(draft.get(field), passages, catalogue)
+            else:
+                validate_prose_field(field, draft.get(field))
+            accepted[field] = draft[field]
+        except ValueError as error:
+            failures[field] = str(error)
+    if {'screening', 'vaccination'} <= set(accepted) and not TIMING.search(accepted['screening'] + ' ' + accepted['vaccination']):
+        failures['screening'] = 'Include when to review or perform screening'
+        accepted.pop('screening')
+
+    for field, reason in failures.items():
+        schema = question_format(passages, catalogue)
+        definition = schema['json_schema']['schema']
+        definition['properties'] = {field: definition['properties'][field]}
+        definition['required'] = [field]
+        bound = model.bind(response_format=schema, max_tokens=512)
+        require_timing = (field in {'screening', 'vaccination'}
+                          and not any(TIMING.search(accepted.get(key, '')) for key in ('screening', 'vaccination')))
+        progress(f'Q4.4 targeted retry for {field}: {reason}')
+        for attempt in range(1, 4):
+            try:
+                instruction = ('Use only the patient context and adult guideline excerpts. Return only the requested JSON field. '
+                               + FIELD_INSTRUCTIONS[field] + ' Correct this issue: ' + reason + '.')
+                context = {**payload, 'accepted_prose_for_consistency': {k: v for k, v in accepted.items() if k in PROSE_LIMITS}}
+                parsed = call_model(bound, instruction, context)
+                if set(parsed) != {field}:
+                    raise ValueError(f'Return only the {field} field')
+                value = parsed[field]
+                if field == 'evidence':
+                    check_evidence(value, passages, catalogue)
+                else:
+                    validate_prose_field(field, value)
+                    if require_timing and not TIMING.search(value):
+                        raise ValueError(f'Include when to review or perform {field}')
+                accepted[field] = value
+                break
+            except ModelRequestError:
                 raise
-            raise ModelRequestError(f'Q4.4 model request failed: {type(error).__name__}') from None
+            except ValueError as error:
+                reason = str(error)
+                progress(f'Q4.4 {field} attempt {attempt}/3 rejected: {reason}')
+        else:
+            raise ModelOutputError(f'Q4.4 {field} failed three targeted attempts')
+    validate_response(accepted, passages, catalogue)
+    return accepted
+
+
+def generate_q44(model, payload, passages, catalogue, progress):
+    bound = model.bind(response_format=question_format(passages, catalogue), max_tokens=2500)
+    correction = ''
+    for attempt in range(1, 3):
         try:
-            metadata = getattr(response, 'response_metadata', {}) or {}
-            if metadata.get('done_reason') != 'stop':
-                raise ValueError('Model did not report a normal stop')
-            parsed = parse_model_json(response.content)
+            parsed = call_model(bound, INSTRUCTIONS + correction, payload)
+        except ModelRequestError:
+            raise
+        except ValueError as error:
+            progress(f'Q4.4 full attempt {attempt}/2 rejected: {error}')
+            correction = '\nCorrection: ' + str(error) + '. Rewrite briefly from the same source excerpts.'
+            continue
+        try:
             validate_response(parsed, passages, catalogue)
             return parsed
         except ValueError as error:
-            progress(f'Q4.4 attempt {attempt}/3 rejected: {error}')
-            correction = '\nCorrection: ' + str(error) + '. Rewrite briefly from the same source excerpts.'
-    raise ModelOutputError('Q4.4 failed after three reviewed-source attempts')
+            progress(f'Q4.4 full response needs field repair: {error}')
+            break
+    else:
+        parsed = {}
+    try:
+        return repair_fields(model, payload, parsed, passages, catalogue, progress)
+    except ModelOutputError:
+        raise
+    except ValueError as error:
+        raise ModelOutputError(f'Q4.4 repaired response did not pass validation: {error}') from None
 
 
 def amend_patient_data(report, summary):
@@ -233,12 +336,13 @@ def run_repair(output_dir, model, progress=print):
         blocks = reports[pid]['blocks']
         payload = build_payload(summaries[pid], blocks, passages, catalogue)
         identity = digest(dict(fingerprint=fingerprint, payload=payload))
+        compatible = digest(dict(fingerprint={**fingerprint, 'code': PREVIOUS_REPAIR_CODE}, payload=payload))
         cache = output / 'q44_checkpoints' / f'Patient_{pid}.json'
         progress(f'Patient {pid}: Q4.4 retrieval and generation')
         try:
             if cache.is_file():
                 saved = json.loads(cache.read_text())
-                if saved.get('fingerprint') != identity or saved.get('hash') != digest(saved.get('response')):
+                if saved.get('fingerprint') not in {identity, compatible} or saved.get('hash') != digest(saved.get('response')):
                     raise ValueError(f'Patient {pid}: repair checkpoint input or hash mismatch')
                 raw = saved['response']
                 progress(f'Patient {pid}: Q4.4 reused from repair checkpoint')

@@ -54,7 +54,26 @@ class Q44RagRepairTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertIn('Model did not report a normal stop', calls[1][0][1])
 
-    def test_only_targets_generate_and_a_second_run_reuses_their_checkpoints(self):
+    def test_targeted_recovery_rewrites_only_the_invalid_field(self):
+        output = self.fixture_response()
+        fields = []
+
+        def bind(response_format, **kwargs):
+            keys = response_format['json_schema']['schema']['required']
+            fields.append(keys)
+            if keys == list(repair.FIELDS):
+                response = dict(output, rationale='')
+            else:
+                self.assertEqual(keys, ['rationale'])
+                response = {'rationale': output['rationale']}
+            return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(response),
+                                   response_metadata=dict(done_reason='stop')))
+
+        result = repair.generate_q44(SimpleNamespace(bind=bind), {}, self.passages, self.catalogue, lambda _: None)
+        self.assertEqual(result, output)
+        self.assertEqual(fields, [list(repair.FIELDS), ['rationale']])
+
+    def test_previous_version_checkpoints_reuse_37_and_generate_only_five(self):
         original = {}
         for pid in sorted(repair.PATIENT_IDS):
             original[pid] = dict(blocks={qid: dict(answer=f'Saved {pid} {qid}', patient_data_used=['existing'])
@@ -83,11 +102,19 @@ class Q44RagRepairTests(unittest.TestCase):
              patch.object(repair, 'retrieve_q44', return_value=self.passages), \
              patch.object(repair, 'generate_q44', return_value=self.fixture_response()) as generate, \
              patch.object(repair, 'export_review_archive', side_effect=export):
-            self.assertEqual(repair.run_repair(directory, model, lambda _: None)['status'], 'COMPLETE')
+            with patch.object(repair, 'sha', return_value=repair.PREVIOUS_REPAIR_CODE):
+                self.assertEqual(repair.run_repair(directory, model, lambda _: None)['status'], 'COMPLETE')
             self.assertEqual(generate.call_count, 42)
-            self.assertEqual(len(list((Path(directory) / 'rag_q44_repair/q44_checkpoints').glob('*.json'))), 42)
+            cache = Path(directory) / 'rag_q44_repair/q44_checkpoints'
+            missing = [8, 15, 32, 48, 62]
+            for pid in missing:
+                (cache / f'Patient_{pid}.json').unlink()
+            self.assertEqual(len(list(cache.glob('*.json'))), 37)
+            generate.reset_mock()
             self.assertEqual(repair.run_repair(directory, model, lambda _: None)['status'], 'COMPLETE')
-            self.assertEqual(generate.call_count, 42)
+            self.assertEqual(generate.call_count, 5)
+            self.assertEqual([call.args[1]['previous_answers']['Q2.2'] for call in generate.call_args_list],
+                             [f'Saved {pid} Q2.2' for pid in missing])
             self.assertEqual(len(seen), 2)
 
 
