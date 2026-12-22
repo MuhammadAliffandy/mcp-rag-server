@@ -789,7 +789,9 @@ def validate_q44_lengths(result, limits):
 
 
 def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retrieve,progress=None,require_reviewed=True,
-                    checkpoint_path=None,resume=False,model_timeout_seconds=300.0):
+                    checkpoint_path=None,resume=False,model_timeout_seconds=300.0,question_builder=None):
+    if question_builder is not None and checkpoint_path is not None:
+        raise ModelOutputError('This report policy uses the acceptance runner for disk checkpoints')
     emit = progress or (lambda message: None)
     emit('Building deterministic patient summary')
     s=(dataset or ClinicalDataset()).summary(patient_id,entered_date)
@@ -894,6 +896,7 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         for previous_report_hash in (
             '684aa2dd463c3a5f161af7800fd4b9ddb19f36c744c39a586032f9dc5c548b49',  # 16a1adc
             'fc2c7ea1279410c84ece8391e264826d5a39f4a3d216f8aead360b963fd5dc8b',  # 30f185a / 0bb0ff5
+            'a13fcb46c6124e702077c190a74cda9d222c01b16bdc33311837c11cd8f5396f',  # 574d68f
         ):
             previous_report_code = {**code_hashes, 'PineBioML/report/clinical_report.py': previous_report_hash}
             compatible_fingerprints.append(digest(dict(summary=s, sources=retrieved, model=model_config,
@@ -936,6 +939,12 @@ def generate_report(patient_id,entered_date,llm=None,dataset=None,retriever=retr
         if 'nancy' not in data_text and 'histologic' not in data_text:
             flags=[f for f in flags if 'Histology is not available' not in f]
         if cat=='Q3.1' and s['family_history_crc']=='yes':flags.append('Family history is recorded as yes or no only. Confirm the relative and the age at diagnosis with the patient.')
+        if question_builder is not None:
+            prepared = question_builder(llm, cat, s, blocks, passages, fixed, emit)
+            if prepared is not None:
+                blocks[cat] = {**prepared, 'flags': list(dict.fromkeys(flags+prepared['flags']))}
+                emit(f'{cat}: completed')
+                continue
         if skip:
             output=dict(answer=fixed,rationale='',evidence=[],flags=[])
         elif not passages:

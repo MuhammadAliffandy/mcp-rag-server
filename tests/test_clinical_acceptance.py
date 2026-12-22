@@ -38,8 +38,13 @@ class ClinicalAcceptanceTests(unittest.TestCase):
                 self.check_output(question, answer)
         self.check_output('Q4.2', 'No. The supplied excerpt does not address TDM for the documented medication.')
         self.check_output('Q5.3', 'The patient can review suitable activity with the care team.')
+        worked_example = self.dataset.summary(4, '2025-09-18')
         with self.assertRaisesRegex(ValueError, 'clinician-confirmed'):
-            self.check_output('Q2.3', 'The recommended next option is to optimize current medication.', patient=4)
+            self.check_output('Q2.3', 'The recommended next option is to optimize current medication.',
+                              summary=worked_example, patient=4)
+        earlier_visit = self.dataset.summary(4, '2024-06-28')
+        self.check_output('Q2.3', 'The recommended next option is to optimize current medication.',
+                          summary=earlier_visit, patient=4)
 
     def test_tdm_requires_exact_amount_range_and_unit_in_quote(self):
         summary = deepcopy(self.summary)
@@ -215,6 +220,31 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         self.assertIn(result['rationale_source']['quote'], result['rationale'])
         self.assertEqual(result['answer'].splitlines(), [draft['screening'], draft['vaccination']])
         self.assertLess(len(result['rationale']), 320)
+
+    def test_web_alignment_keeps_the_completed_dgx_pilot_checkpoint(self):
+        checksum = 'a' * 64
+        targets = {1: ('Q4.2',)}
+        report = {'blocks': {'Q4.2': {'answer': 'Original'}}}
+        block = {'answer': 'No. Synthetic accepted pilot answer.', 'rationale': 'Fixture.', 'evidence': []}
+        model = SimpleNamespace(runtime_profile=lambda: {'model': 'fixture'})
+        sources = {'Q4.2': []}
+        report_code = Path(repair.clinical.__file__)
+        old_code = [repair.PRE_WEB_POLICY_ACCEPTANCE_CODE, repair.PRE_WEB_POLICY_REPORT_CODE,
+                    repair.sha(report_code.with_name('questions_20261215.json')),
+                    repair.sha(report_code.with_name('reviewed_references.json')), repair.q44.PRE_WEB_POLICY_REPAIR_CODE]
+        previous = repair.digest(dict(archive=checksum, model=model.runtime_profile(), sources=sources, code=old_code))
+        fingerprint = repair.digest(dict(run=previous, patient=1, summary=self.summary, report=report, questions=targets[1]))
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / 'clinical_acceptance/checkpoints'
+            repair.save_checkpoint(cache / f'{previous}-1.json', fingerprint, {'Q4.2': block})
+            with patch.object(repair, 'read_plan', return_value=(checksum, targets)), \
+                 patch.object(repair, 'load_verified_reports', return_value=({1: report}, {1: self.summary})), \
+                 patch.object(repair, 'select_passages', return_value=sources), \
+                 patch.object(repair, 'regenerate') as regenerate, \
+                 patch.object(repair, 'publish', return_value={'status': 'COMPLETE'}):
+                self.assertEqual(repair.run_acceptance(directory, model, 'fixture', progress=lambda _: None)['status'], 'COMPLETE')
+            regenerate.assert_not_called()
+            self.assertEqual(report['blocks']['Q4.2'], block)
 
 
 if __name__ == '__main__':

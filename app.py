@@ -38,9 +38,10 @@ with st.sidebar.expander("Clinical report (December 2026)", expanded=True):
         st.session_state.pop("revised_report_docx", None)
         with st.spinner("Building patient summary and consulting guidelines..."):
             try:
-                from PineBioML.report.clinical_report import generate_report, export_docx
+                from PineBioML.report.aligned import generate_aligned_report
+                from PineBioML.report.clinical_report import export_docx
                 from io import BytesIO
-                report = generate_report(int(report_patient), report_date.isoformat())
+                report = generate_aligned_report(int(report_patient), report_date.isoformat())
                 report_buffer = BytesIO()
                 export_docx(report, report_buffer)
                 st.session_state.revised_report_docx = report_buffer.getvalue()
@@ -48,6 +49,7 @@ with st.sidebar.expander("Clinical report (December 2026)", expanded=True):
             except Exception:
                 st.error("Report generation failed validation. Verify the entered date and the configured model; no partial report was exported.")
     if "revised_report_docx" in st.session_state:
+        st.caption("Clinical review pending.")
         st.download_button("Download Word report", st.session_state.revised_report_docx,
                            file_name=f"ColonoSense_Patient_{st.session_state.revised_report_patient}.docx",
                            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")

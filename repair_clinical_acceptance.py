@@ -18,9 +18,12 @@ from repair_q44_rag import MISSING_DATA_FLAG, retrieve_q44, sha, validate_prose_
 
 
 PILOT = (4, 8, 12, 61)
+REPORT_POLICY = 'clinical_acceptance'
 PRE_STRUCTURED_Q44_ACCEPTANCE_CODE = '4b2164382cda6518d65e6f489ebed044328670c528fe24e8bbc0c740c9c3af4c'
 PRE_TIMING_ACCEPTANCE_CODE = '9fd894d0ff047de934d7ad27916332ed9ea93af3c7bbc49ad3d0200bafc0b957'
 PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE = '1adfb16131f2f2a89143dbf4834adb6e98067ca33b3a86c60abb787f29915cf8'
+PRE_WEB_POLICY_ACCEPTANCE_CODE = '48ab0620447640c1acf7ca33ecfb9d1802aae347868961b007725d2412f8a49e'
+PRE_WEB_POLICY_REPORT_CODE = 'a13fcb46c6124e702077c190a74cda9d222c01b16bdc33311837c11cd8f5396f'
 Q44_ADULT_VACCINATION_ANCHORS = {'Tier 1_IM_AGA_1_': [(2, 'best practice advice 8:')]}
 EXPECTED_4 = 'escalate to advanced therapy'
 SOURCE_PATH = ROOT / 'internal_docs/Guidelines as RAG'
@@ -153,6 +156,16 @@ def select_passages(questions):
     return result
 
 
+def with_current_q44_sources(selected):
+    if 'Q4.4' not in selected:
+        return selected
+    return {**selected, 'Q4.4': retrieve_q44(SOURCE_PATH, additional_anchors=Q44_ADULT_VACCINATION_ANCHORS)}
+
+
+def is_client_worked_example(patient, summary):
+    return patient == 4 and summary['index_date'] == '2025/09/18'
+
+
 def normalize(text):
     return re.sub(r'[^a-z0-9]+', ' ', text.casefold()).strip()
 
@@ -179,7 +192,7 @@ def select_targets(reports, summaries):
         summary = summaries[patient]
         answers = {question: block['answer'] for question, block in blocks.items()}
         # The worked example is a named acceptance test in the client specification.
-        if patient == 4 and summary['index_date'] == '2025/09/18' and EXPECTED_4 not in normalize(answers['Q2.3']):
+        if is_client_worked_example(patient, summary) and EXPECTED_4 not in normalize(answers['Q2.3']):
             questions.update(('Q2.3', 'Q4.4'))
         if repeated_sentence(answers['Q3.2']):
             questions.add('Q3.2')
@@ -286,14 +299,14 @@ def validate_repair(output, summary, blocks, question, patient):
     if not answer.strip():
         raise ValueError('Answer is empty')
     if answer.startswith(('Cannot be determined', 'Not applicable')):
-        if question == 'Q2.3' and patient == 4:
+        if question == 'Q2.3' and is_client_worked_example(patient, summary):
             raise ValueError('Address the clinician-confirmed option for this worked example')
         if question in {'Q4.2', 'Q4.4'}:
             raise ValueError('Address the recorded current therapy and explain any evidence or history limitations')
         return
     if repeated_sentence(answer):
         raise ValueError('Remove repeated sentences from Answer')
-    if question == 'Q2.3' and patient == 4 and EXPECTED_4 not in plain:
+    if question == 'Q2.3' and is_client_worked_example(patient, summary) and EXPECTED_4 not in plain:
         raise ValueError('For the dated worked example, select the clinician-confirmed advanced-therapy option')
     if question == 'Q4.2':
         if not re.match(r'^(?:yes|no)\b', answer, re.I) or re.search(
@@ -329,7 +342,7 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
         raise clinical.ModelOutputError(f'{question}: the audited target is now a deterministic block')
     spec = clinical.QUESTIONS[question]
     instructions = INSTRUCTIONS + '\n' + GUIDANCE[question]
-    if question == 'Q2.3' and patient == 4:
+    if question == 'Q2.3' and is_client_worked_example(patient, summary):
         instructions += (' The client worked example for this exact visit confirms escalation to advanced therapy. '
                          'Explain the choice from the recorded data and substantiate it with the retrieved guidelines.')
     payload = dict(question=spec['question'], rules=spec['rules'], **context_for(summary, blocks, question))
@@ -360,15 +373,18 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
     if question == 'Q4.4':
         flags.append(MISSING_DATA_FLAG)
     # Preserve flags computed for this same report context in the verified baseline.
-    original_flags = blocks[question]['flags']
+    original_flags = blocks.get(question, {}).get('flags', [])
     computed_flags = set(summary['flags'])
     warnings = [reviewed_reference(p).get('warning') for p in passages]
     flags = list(dict.fromkeys([flag for flag in original_flags if flag in computed_flags]
                               + [warning for warning in warnings if warning] + flags))
-    output.update(heading=blocks[question]['heading'], flags=flags,
+    output.update(heading=f'{question} {spec["question"]}', flags=flags,
                   patient_data_used=data_lines(summary, blocks, question, output['answer']),
                   sources={p['source_id']: {key: p[key] for key in ('source', 'tier', 'page', 'pages') if key in p}
-                           for p in passages}, generation_runtime=model.runtime_profile())
+                           for p in passages})
+    runtime = getattr(model, 'runtime_profile', None)
+    if callable(runtime):
+        output['generation_runtime'] = runtime()
     if output['answer'].startswith(('Not applicable', 'Cannot be determined')):
         output['evidence'] = []
     return output
@@ -412,6 +428,8 @@ def publish(output, reports, targets, archive_sha, full, progress):
         for pid, report in sorted(reports.items()):
             index = report['header']['index_date'].replace('/', '-')
             report['generated_date'] = date.today().strftime('%Y/%m/%d')
+            report['report_policy'] = REPORT_POLICY
+            report['clinical_review'] = 'PENDING'
             word, structured = export_pair(report, staging, f'Patient_{pid}_{index}', clinical.export_docx)
             rows.append(dict(patient_id=pid, status='SUCCESS', index_date=index, report_docx=word.name,
                              report_sha256=sha(word), report_json=structured.name, report_json_sha256=sha(structured),
@@ -452,16 +470,19 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     shared_code = [sha(path) for path in (Path(clinical.__file__),
                    Path(clinical.__file__).with_name('questions_20261215.json'),
                    Path(clinical.__file__).with_name('reviewed_references.json'))]
+    previous_shared_code = [PRE_WEB_POLICY_REPORT_CODE, *shared_code[1:]]
     previous_fingerprints = (
-        digest(dict(**inputs, code=[PRE_TIMING_ACCEPTANCE_CODE, *shared_code, q44.PRE_TIMING_REPAIR_CODE])),
-        digest(dict(**inputs, code=[PRE_STRUCTURED_Q44_ACCEPTANCE_CODE, *shared_code])),
+        digest(dict(**inputs, code=[PRE_TIMING_ACCEPTANCE_CODE, *previous_shared_code, q44.PRE_TIMING_REPAIR_CODE])),
+        digest(dict(**inputs, code=[PRE_STRUCTURED_Q44_ACCEPTANCE_CODE, *previous_shared_code])),
     )
-    if 'Q4.4' in selected:
-        selected = {**selected, 'Q4.4': retrieve_q44(SOURCE_PATH, additional_anchors=Q44_ADULT_VACCINATION_ANCHORS)}
+    selected = with_current_q44_sources(selected)
     inputs = {**inputs, 'sources': selected}
-    recent = digest(dict(**inputs, code=[PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE, *shared_code,
-                                        q44.PRE_RATIONALE_CHOICE_REPAIR_CODE]))
-    previous_fingerprints = (recent, *previous_fingerprints)
+    previous_fingerprints = (
+        digest(dict(**inputs, code=[PRE_WEB_POLICY_ACCEPTANCE_CODE, *previous_shared_code, q44.PRE_WEB_POLICY_REPAIR_CODE])),
+        digest(dict(**inputs, code=[PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE, *previous_shared_code,
+                                    q44.PRE_RATIONALE_CHOICE_REPAIR_CODE])),
+        *previous_fingerprints,
+    )
     fingerprint = digest(dict(**inputs, code=[sha(Path(__file__)), *shared_code, sha(Path(q44.__file__))]))
     pilot = tuple(p for p in PILOT if p in targets) or tuple(sorted(targets)[:len(PILOT)])
     remaining = tuple(p for p in sorted(targets) if p not in pilot)

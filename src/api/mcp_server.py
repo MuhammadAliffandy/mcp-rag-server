@@ -602,8 +602,8 @@ def query_core_rag(patient_id: str, query_intent: str, entered_date: str = "") -
 @mcp.tool()
 def generate_clinical_report(patient_id: int, entered_date: str) -> str:
     """Generate the revised 18-question report from an anonymous patient number and entered date."""
-    from PineBioML.report.clinical_report import generate_report
-    return json.dumps(generate_report(patient_id, entered_date), ensure_ascii=False)
+    from PineBioML.report.aligned import generate_aligned_report
+    return json.dumps(generate_aligned_report(patient_id, entered_date), ensure_ascii=False)
 
 
 @mcp.tool()

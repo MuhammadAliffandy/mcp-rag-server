@@ -8,6 +8,7 @@ import unittest
 
 from PineBioML.clinical import DATASET, ROOT, ClinicalDataset
 from PineBioML.report.clinical_report import QUESTIONS, fixed_answer, patient_data, validate_model_output
+from repair_clinical_acceptance import REPORT_POLICY, data_lines
 
 TEST_MODULES = [
     'tests.test_clinical_revision',
@@ -80,7 +81,12 @@ def check_report(report, dataset=None, verify_evidence=True):
         if not types_valid:
             continue
         record(category + ':heading', block['heading'] == f'{category} {spec["question"]}')
-        record(category + ':patient_data', block['patient_data_used'] == patient_data(summary, category))
+        expected_data = patient_data(summary, category)
+        if report.get('report_policy') == REPORT_POLICY and category in {'Q2.3', 'Q4.4'}:
+            dependencies = ('Q2.2', 'Q2.3') if category == 'Q4.4' else ('Q2.2',)
+            expected_data = (data_lines(summary, previous, category, block['answer'])
+                             if types_valid and all(key in previous for key in dependencies) else None)
+        record(category + ':patient_data', block['patient_data_used'] == expected_data)
         expected = fixed_answer(summary, category, previous)
         record(category + ':answer_present', isinstance(block['answer'], str) and bool(block['answer'].strip()))
         if expected is not None:
@@ -105,10 +111,13 @@ def check_report(report, dataset=None, verify_evidence=True):
                         pdf_cache[path] = PdfReader(path)
                     reader = pdf_cache[path]
                     page_number = meta['page']
-                    if not isinstance(page_number, int) or not 1 <= page_number <= len(reader.pages):
+                    pages = meta.get('pages', [page_number])
+                    if (not isinstance(pages, list) or not pages or not all(
+                            type(page) is int and 1 <= page <= len(reader.pages) for page in pages)
+                            or page_number not in pages):
                         raise ValueError('Invalid source page')
                     passages.append(dict(source_id=source_id, source=path.name,
-                                         text=reader.pages[page_number - 1].extract_text() or '',
+                                         text='\n'.join(reader.pages[page - 1].extract_text() or '' for page in pages),
                                          bibliography='\n'.join(p.extract_text() or '' for p in reader.pages[:2])))
                 # No evidence is appropriate for questions that do not apply.
                 selected = [] if isinstance(block['answer'], str) and block['answer'].startswith(('Cannot be determined', 'Not applicable:')) else passages

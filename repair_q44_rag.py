@@ -32,6 +32,7 @@ PREVIOUS_REPAIR_CODE = 'a34a2abce61f75a302bf76b0ec39a42adcce7f43743c74a706d27f27
 PRE_ACCEPTANCE_REPAIR_CODE = 'e75ee6d43e2eec6b719488de5cac55f9534cfe969c9029b4ea297f61399b4995'
 PRE_TIMING_REPAIR_CODE = 'bc47c7cc81d98a10769e1f525917ab9ec304508c1a7243330605f7b9258dbbe4'
 PRE_RATIONALE_CHOICE_REPAIR_CODE = '8ddbb4b96e3df62b9ebec876204cc03e94c2bc661362a6e6bca63af6541b87b9'
+PRE_WEB_POLICY_REPAIR_CODE = 'ebd53e67c7f6141416b93b04f1d18fb30497586a3a541619d1ef6b42f90b5ee8'
 PROSE_LIMITS = {'screening': 620, 'vaccination': 620, 'rationale': 320}
 FIELDS = (*PROSE_LIMITS, 'evidence')
 TIMING = re.compile(r'\b(?:before|during|after|baseline|annual\w*|at diagnosis|now|at the next|prior to|when|yearly|'
@@ -218,7 +219,7 @@ def call_model(model, prompt, payload):
             raise
         raise ModelRequestError(f'Q4.4 model request failed: {type(error).__name__}') from None
     metadata = getattr(response, 'response_metadata', {}) or {}
-    if metadata.get('done_reason') != 'stop':
+    if metadata.get('done_reason', metadata.get('finish_reason')) != 'stop':
         raise ValueError('Model did not report a normal stop')
     parsed = parse_model_json(response.content)
     if not isinstance(parsed, dict):
@@ -402,7 +403,7 @@ def run_repair(output_dir, model, progress=print):
         identity = digest(dict(fingerprint=fingerprint, payload=payload))
         compatible = {digest(dict(fingerprint={**fingerprint, 'code': code}, payload=payload))
                       for code in (PREVIOUS_REPAIR_CODE, PRE_ACCEPTANCE_REPAIR_CODE, PRE_TIMING_REPAIR_CODE,
-                                   PRE_RATIONALE_CHOICE_REPAIR_CODE)}
+                                   PRE_RATIONALE_CHOICE_REPAIR_CODE, PRE_WEB_POLICY_REPAIR_CODE)}
         cache = output / 'q44_checkpoints' / f'Patient_{pid}.json'
         progress(f'Patient {pid}: Q4.4 retrieval and generation')
         try:
