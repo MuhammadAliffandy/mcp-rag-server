@@ -123,7 +123,7 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         evidence_properties = repair.q44.question_format(passages, catalogue)['json_schema']['schema']['properties']['evidence']['properties']
         choices = {key: {'quote_id': slot['properties']['quote_id']['enum'][0]}
                    for key, slot in evidence_properties.items()}
-        draft = dict(screening='The test fixture mentions hepatitis B screening at baseline.',
+        draft = dict(screening='The test fixture mentions hepatitis B screening for this patient.',
                      vaccination='The test fixture mentions influenza vaccination annually.',
                      rationale='The test fixture checks whether independent prose survives a retry.', evidence=choices)
         summary = deepcopy(self.summary)
@@ -147,6 +147,47 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         self.assertEqual(requested, [['screening', 'vaccination', 'rationale', 'evidence'], ['screening']])
         self.assertEqual(result['answer'].splitlines(), ['The fixture mentions an IGRA at baseline.', draft['vaccination']])
         self.assertEqual(len(result['evidence']), 3)
+        self.assertNotIn('tb_screening_sources', result)
+
+    def test_verified_tb_guidance_completes_a_missing_screening_topic_without_regenerating(self):
+        passages = repair.retrieve_q44(additional_anchors=repair.Q44_ADULT_VACCINATION_ANCHORS)
+        summary = deepcopy(self.summary)
+        summary['current_medications'] = [{'name': 'Synthetic therapy', 'drug_class': 'biologic',
+                                           'dose': 1, 'frequency': 'once daily', 'route': 'oral',
+                                           'start_date': '2025/01/01', 'years': 1.0}]
+        blocks = {**deepcopy(self.blocks), 'Q4.4': {'heading': 'Q4.4 Fixture', 'flags': []}}
+        calls = []
+
+        def bind(response_format, max_tokens):
+            schema = response_format['json_schema']['schema']
+            calls.append(schema['required'])
+            properties = schema['properties']
+            response = dict(screening='The fixture mentions hepatitis B screening at baseline.',
+                            vaccination='The fixture mentions influenza vaccination annually.',
+                            rationale=properties['rationale']['enum'][0],
+                            evidence={key: {'quote_id': slot['properties']['quote_id']['enum'][0]}
+                                      for key, slot in properties['evidence']['properties'].items()})
+            return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(response), response_metadata={'done_reason': 'stop'}))
+
+        result = repair.regenerate(SimpleNamespace(bind=bind), 'Q4.4', summary, blocks, passages, 1, lambda _: None)
+        screening, vaccination = result['answer'].splitlines()
+        evidence = result['tb_screening_sources']['method']
+        source = next(p for p in passages if p['source_id'] == evidence['source_id'])
+        self.assertEqual(calls, [['screening', 'vaccination', 'rationale', 'evidence']])
+        self.assertIn(evidence['quote'], source['text'])
+        self.assertIn(evidence['quote'].rstrip('.'), screening)
+        self.assertIn('during current therapy', screening)
+        self.assertEqual(vaccination, 'The fixture mentions influenza vaccination annually.')
+        repair.validate_repair(result, summary, blocks, 'Q4.4', 1)
+
+    def test_tb_guidance_for_proposed_therapy_keeps_source_timing(self):
+        passages = repair.retrieve_q44(additional_anchors=repair.Q44_ADULT_VACCINATION_ANCHORS)
+        blocks = {**self.blocks, 'Q2.3': {'answer': 'The recommended next option is to escalate to advanced therapy.'}}
+        catalogue = repair.q44.evidence_catalogue(passages)
+        guidance = repair.q44_tb_review(catalogue, self.summary, blocks)
+        self.assertIn('before starting immunosuppressive therapy', guidance['timing']['quote'])
+        self.assertIn('For proposed therapy', guidance['text'])
+        self.assertIsNone(repair.q44_tb_review(catalogue, self.summary, self.blocks))
 
     def test_migrates_verified_previous_pilot_checkpoint(self):
         report = {'blocks': {'Q4.2': {'answer': 'Original'}, 'Q4.4': {'answer': 'Original'}}}

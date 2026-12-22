@@ -24,6 +24,7 @@ PRE_TIMING_ACCEPTANCE_CODE = '9fd894d0ff047de934d7ad27916332ed9ea93af3c7bbc49ad3
 PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE = '1adfb16131f2f2a89143dbf4834adb6e98067ca33b3a86c60abb787f29915cf8'
 PRE_WEB_POLICY_ACCEPTANCE_CODE = '48ab0620447640c1acf7ca33ecfb9d1802aae347868961b007725d2412f8a49e'
 PRE_WEB_POLICY_REPORT_CODE = 'a13fcb46c6124e702077c190a74cda9d222c01b16bdc33311837c11cd8f5396f'
+PRE_TB_ACCEPTANCE_CODE = '6a5848fcfa45c4376fe4974564bbe74656eb3952fcbe701da809d71a165de0f3'
 Q44_ADULT_VACCINATION_ANCHORS = {'Tier 1_IM_AGA_1_': [(2, 'best practice advice 8:')]}
 EXPECTED_4 = 'escalate to advanced therapy'
 SOURCE_PATH = ROOT / 'internal_docs/Guidelines as RAG'
@@ -269,6 +270,33 @@ def validate_q44_context(field, value, summary, blocks):
         raise ValueError('Do not describe the patient as receiving absent immunosuppressive therapy')
 
 
+def q44_tb_review(catalogue, summary, blocks):
+    if not current_or_proposed_immune_therapy(summary, blocks):
+        return None
+    method = next((entry for entry in catalogue.values() if entry['quote'].startswith('TB evaluation is based on')
+                   and re.search(r'\bIGRA\b', entry['quote'])), None)
+    timing = next((entry for entry in catalogue.values()
+                   if 'before starting immunosuppressive therapy' in entry['quote'].casefold()), None)
+    if method is None or timing is None:
+        raise clinical.ModelOutputError('Q4.4: verified TB assessment and timing passages are required')
+    on_treatment = any(med['drug_class'] in CURRENT_IMMUNE_CLASSES for med in summary['current_medications'])
+    if on_treatment:
+        note = 'Review prior TB assessment and whether reassessment is indicated during current therapy.'
+    else:
+        note = f'For proposed therapy, verify TB assessment before initiation [{timing["citation"]}].'
+    return dict(text=f'{note} {method["quote"].rstrip(".")} [{method["citation"]}].', method=method,
+                **({} if on_treatment else {'timing': timing}))
+
+
+def q44_screening_with_tb(screening, tb_review):
+    if tb_review is None or TB.search(screening):
+        return screening
+    combined = f'{screening} {tb_review["text"]}'
+    if len(combined) >= q44.PROSE_LIMITS['screening'] - 3:
+        raise ValueError('Keep initial screening to a short paragraph so the verified TB guidance fits')
+    return combined
+
+
 def q44_rationale_choices(catalogue, summary, blocks):
     classes = ', '.join(sorted({med['drug_class'] for med in summary['current_medications']}))
     context = f'Current medication classes include {classes}.' if classes else 'Current medication is not recorded.'
@@ -347,10 +375,16 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
                          'Explain the choice from the recorded data and substantiate it with the retrieved guidelines.')
     payload = dict(question=spec['question'], rules=spec['rules'], **context_for(summary, blocks, question))
     if question == 'Q4.4':
+        catalogue = q44.evidence_catalogue(passages)
+        tb_review = q44_tb_review(catalogue, summary, blocks)
+
         def check(field, value):
+            if field == 'screening':
+                if not (TIMING.search(value) or q44.TIMING.search(value)):
+                    raise ValueError('State when screening is indicated for the recorded context')
+                value = q44_screening_with_tb(value, tb_review)
             validate_q44_context(field, value, summary, blocks)
 
-        catalogue = q44.evidence_catalogue(passages)
         rationale_choices = q44_rationale_choices(catalogue, summary, blocks)
         payload = {**q44.build_payload(summary, blocks, passages, catalogue), **payload}
         progress('Q4.4: requesting separate structured screening and vaccination fields')
@@ -358,6 +392,12 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
                                timed_recovery=True, rationale_choices=rationale_choices)
         output = q44.validate_response(raw, passages, catalogue, check, rationale_choices)
         output['rationale_source'] = catalogue[raw['rationale']]
+        screening, vaccination = output['answer'].split('\n', 1)
+        completed_screening = q44_screening_with_tb(screening, tb_review)
+        if completed_screening != screening:
+            output['answer'] = completed_screening + '\n' + vaccination
+            output['tb_screening_sources'] = {key: entry for key, entry in tb_review.items() if key != 'text'}
+            progress('Q4.4: included verified TB screening guidance for the recorded therapy')
     else:
         for attempt in range(2):
             output = clinical.request_model_output(model, instructions, payload, passages, question, progress=progress)
@@ -411,7 +451,11 @@ def repair_patient(patient, questions, report, summary, selected, model, checkpo
             blocks[question] = saved[question]
             report_progress(f'{question}: reused acceptance checkpoint')
             continue
-        blocks[question] = regenerate(model, question, summary, blocks, selected[question], patient, report_progress)
+        try:
+            blocks[question] = regenerate(model, question, summary, blocks, selected[question], patient, report_progress)
+        except clinical.ModelOutputError as error:
+            error.question = question
+            raise
         saved[question] = blocks[question]
         save_checkpoint(checkpoint, fingerprint, saved)
         report_progress(f'{question}: acceptance draft saved')
@@ -478,6 +522,7 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     selected = with_current_q44_sources(selected)
     inputs = {**inputs, 'sources': selected}
     previous_fingerprints = (
+        digest(dict(**inputs, code=[PRE_TB_ACCEPTANCE_CODE, *shared_code, sha(Path(q44.__file__))])),
         digest(dict(**inputs, code=[PRE_WEB_POLICY_ACCEPTANCE_CODE, *previous_shared_code, q44.PRE_WEB_POLICY_REPAIR_CODE])),
         digest(dict(**inputs, code=[PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE, *previous_shared_code,
                                     q44.PRE_RATIONALE_CHOICE_REPAIR_CODE])),
@@ -489,7 +534,8 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     patients = pilot + remaining if full else pilot
     progress(f'Acceptance mode {"batch" if full else "pilot"}: {len(patients)} patients; '
              f'{sum(len(targets[p]) for p in patients)} selected questions.')
-    failed = []
+    failures = []
+    status_file = output / ('latest_full_failures.json' if full else 'latest_pilot_failures.json')
     for patient in patients:
         checkpoint = output / 'checkpoints' / f'{fingerprint}-{patient}.json'
         try:
@@ -498,11 +544,15 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
         except clinical.ModelRequestError:
             raise
         except clinical.ModelOutputError as error:
-            failed.append(patient)
+            failures.append(dict(patient_id=patient, question=getattr(error, 'question', None), reason=str(error)))
+            atomic_json(status_file, dict(archive_sha256=archive_sha, clinical_review='PENDING', failures=failures))
             progress(f'[Patient {patient}] {error}')
-        if patient == pilot[-1] and failed:
+        if patient == pilot[-1] and failures:
             break
-    if failed:
-        progress(f'Acceptance draft paused. Unresolved anonymous IDs: {failed}. Checkpoints retained.')
+    if failures:
+        failed = [item['patient_id'] for item in failures]
+        progress(f'Acceptance draft paused. Unresolved anonymous IDs: {failed}. Failure summary: {status_file}.')
         return dict(status='COMPLETE_WITH_FAILURES', failed=failed)
-    return publish(output, reports if full else {p: reports[p] for p in patients}, targets, archive_sha, full, progress)
+    result = publish(output, reports if full else {p: reports[p] for p in patients}, targets, archive_sha, full, progress)
+    atomic_json(status_file, dict(archive_sha256=archive_sha, clinical_review='PENDING', failures=[]))
+    return result
