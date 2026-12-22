@@ -131,7 +131,8 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         def bind(response_format, **kwargs):
             required = response_format['json_schema']['schema']['required']
             requested.append(required)
-            content = draft if 'vaccination' in required else {'screening': 'The fixture mentions an IGRA at baseline.'}
+            content = draft if 'vaccination' in required else {
+                'screening': dict(recommendation='The fixture mentions an IGRA', timing='at baseline')}
             return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(content), response_metadata={'done_reason': 'stop'}))
 
         model = SimpleNamespace(bind=bind, runtime_profile=lambda: {'model': 'fixture'})
@@ -152,11 +153,41 @@ class ClinicalAcceptanceTests(unittest.TestCase):
             repair.save_checkpoint(path / 'previous-1.json', fingerprint, earlier)
             with patch.object(repair, 'regenerate', return_value={'answer': 'Synthetic Q4.4 draft.'}) as generate:
                 repair.repair_patient(1, questions, report, self.summary, {'Q4.2': [], 'Q4.4': []}, None,
-                                      path / 'current-1.json', 'current', lambda _: None, previous_run_digest='previous')
+                                      path / 'current-1.json', 'current', lambda _: None,
+                                      previous_run_digests=('unavailable', 'previous'))
             self.assertEqual([call.args[1] for call in generate.call_args_list], ['Q4.4'])
             self.assertEqual(report['blocks']['Q4.2'], earlier['Q4.2'])
             self.assertTrue((path / 'previous-1.json').is_file())
             self.assertTrue((path / 'current-1.json').is_file())
+
+    def test_vaccination_recovery_uses_short_components_after_a_capped_draft(self):
+        passages = repair.retrieve_q44(additional_anchors=repair.Q44_ADULT_VACCINATION_ANCHORS)
+        catalogue = repair.q44.evidence_catalogue(passages)
+        self.assertTrue(any('annual inactivated' in choice['quote'].casefold() for choice in catalogue.values()))
+        choices = {key: {'quote_id': slot['properties']['quote_id']['enum'][0]}
+                   for key, slot in repair.q44.question_format(passages, catalogue)['json_schema']['schema']
+                   ['properties']['evidence']['properties'].items()}
+        draft = dict(screening='The synthetic fixture mentions hepatitis B screening at baseline.',
+                     vaccination='x' * repair.q44.PROSE_LIMITS['vaccination'],
+                     rationale='The fixture tests recovery from a capped model field.', evidence=choices)
+        schemas = []
+
+        def bind(response_format, max_tokens):
+            schema = response_format['json_schema']['schema']
+            schemas.append(schema)
+            response = draft if 'screening' in schema['required'] else {
+                'vaccination': {'recommendation': 'Review eligibility for an inactivated influenza vaccine', 'timing': 'each year'}}
+            return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(response), response_metadata={'done_reason': 'stop'}))
+
+        model = SimpleNamespace(bind=bind, runtime_profile=lambda: {'model': 'fixture'})
+        blocks = {**deepcopy(self.blocks), 'Q4.4': {'heading': 'Q4.4 Fixture', 'flags': []}}
+        result = repair.regenerate(model, 'Q4.4', self.summary, blocks, passages, 1, lambda _: None)
+        self.assertEqual(schemas[1]['properties']['vaccination']['required'], ['recommendation', 'timing'])
+        self.assertEqual(len(schemas), 2)
+        self.assertEqual(result['answer'].splitlines(), [draft['screening'],
+                         'Review eligibility for an inactivated influenza vaccine each year.'])
+        self.assertEqual([entry['quote'] for entry in result['evidence']],
+                         [catalogue[choice['quote_id']]['quote'] for choice in choices.values()])
 
 
 if __name__ == '__main__':

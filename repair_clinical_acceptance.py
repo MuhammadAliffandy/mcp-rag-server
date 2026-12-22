@@ -19,6 +19,8 @@ from repair_q44_rag import MISSING_DATA_FLAG, retrieve_q44, sha, validate_prose_
 
 PILOT = (4, 8, 12, 61)
 PRE_STRUCTURED_Q44_ACCEPTANCE_CODE = '4b2164382cda6518d65e6f489ebed044328670c528fe24e8bbc0c740c9c3af4c'
+PRE_TIMING_ACCEPTANCE_CODE = '9fd894d0ff047de934d7ad27916332ed9ea93af3c7bbc49ad3d0200bafc0b957'
+Q44_ADULT_VACCINATION_ANCHORS = {'Tier 1_IM_AGA_1_': [(2, 'best practice advice 8:')]}
 EXPECTED_4 = 'escalate to advanced therapy'
 SOURCE_PATH = ROOT / 'internal_docs/Guidelines as RAG'
 GUIDANCE = {
@@ -241,7 +243,7 @@ def context_for(summary, blocks, question):
 def validate_q44_context(field, value, summary, blocks):
     if '\n' in value or '\r' in value:
         raise ValueError(f'Write one paragraph in the {field} field')
-    if field in {'screening', 'vaccination'} and not (TIMING.search(value) or re.search(r'\byearly\b', value, re.I)):
+    if field in {'screening', 'vaccination'} and not (TIMING.search(value) or q44.TIMING.search(value)):
         raise ValueError(f'State when {field} is indicated for the recorded context')
     if re.search(r'\b(?:depression|anxiety)\b', value, re.I):
         raise ValueError('Keep the answer within infection screening and vaccination')
@@ -314,7 +316,8 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
         catalogue = q44.evidence_catalogue(passages)
         payload = {**q44.build_payload(summary, blocks, passages, catalogue), **payload}
         progress('Q4.4: requesting separate structured screening and vaccination fields')
-        raw = q44.generate_q44(model, payload, passages, catalogue, progress, guidance=GUIDANCE[question], check=check)
+        raw = q44.generate_q44(model, payload, passages, catalogue, progress, guidance=GUIDANCE[question], check=check,
+                               timed_recovery=True)
         output = q44.validate_response(raw, passages, catalogue, check)
     else:
         for attempt in range(2):
@@ -346,17 +349,19 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
 
 
 def repair_patient(patient, questions, report, summary, selected, model, checkpoint, run_digest, progress,
-                   *, previous_run_digest=None):
+                   *, previous_run_digests=()):
     blocks = report['blocks']
     ordered = tuple(question for question in clinical.QUESTIONS if question in questions)
     inputs = dict(patient=patient, summary=summary, report=report, questions=ordered)
     fingerprint = digest(dict(run=run_digest, **inputs))
     saved = load_checkpoint(checkpoint, fingerprint, ordered)
-    if not checkpoint.exists() and previous_run_digest is not None:
-        previous = checkpoint.with_name(f'{previous_run_digest}-{patient}.json')
-        saved = load_checkpoint(previous, digest(dict(run=previous_run_digest, **inputs)), ordered)
-        if saved:
-            progress(f'[Patient {patient}] Found {len(saved)} blocks from the previous acceptance pilot')
+    if not checkpoint.exists():
+        for prior in previous_run_digests:
+            previous = checkpoint.with_name(f'{prior}-{patient}.json')
+            saved = load_checkpoint(previous, digest(dict(run=prior, **inputs)), ordered)
+            if saved:
+                progress(f'[Patient {patient}] Found {len(saved)} blocks from the previous acceptance pilot')
+                break
     for question in ordered:
         report_progress = lambda message: progress(f'[Patient {patient}] {message}')
         if question in saved:
@@ -421,8 +426,14 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     shared_code = [sha(path) for path in (Path(clinical.__file__),
                    Path(clinical.__file__).with_name('questions_20261215.json'),
                    Path(clinical.__file__).with_name('reviewed_references.json'))]
-    fingerprint = digest(dict(**inputs, code=[sha(Path(__file__)), *shared_code, sha(Path(q44.__file__))]))
-    previous_fingerprint = digest(dict(**inputs, code=[PRE_STRUCTURED_Q44_ACCEPTANCE_CODE, *shared_code]))
+    previous_fingerprints = (
+        digest(dict(**inputs, code=[PRE_TIMING_ACCEPTANCE_CODE, *shared_code, q44.PRE_TIMING_REPAIR_CODE])),
+        digest(dict(**inputs, code=[PRE_STRUCTURED_Q44_ACCEPTANCE_CODE, *shared_code])),
+    )
+    if 'Q4.4' in selected:
+        selected = {**selected, 'Q4.4': retrieve_q44(SOURCE_PATH, additional_anchors=Q44_ADULT_VACCINATION_ANCHORS)}
+    fingerprint = digest(dict(archive=archive_sha, model=inputs['model'], sources=selected,
+                              code=[sha(Path(__file__)), *shared_code, sha(Path(q44.__file__))]))
     pilot = tuple(p for p in PILOT if p in targets) or tuple(sorted(targets)[:len(PILOT)])
     remaining = tuple(p for p in sorted(targets) if p not in pilot)
     patients = pilot + remaining if full else pilot
@@ -433,7 +444,7 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
         checkpoint = output / 'checkpoints' / f'{fingerprint}-{patient}.json'
         try:
             repair_patient(patient, targets[patient], reports[patient], summaries[patient], selected, model,
-                           checkpoint, fingerprint, progress, previous_run_digest=previous_fingerprint)
+                           checkpoint, fingerprint, progress, previous_run_digests=previous_fingerprints)
         except clinical.ModelRequestError:
             raise
         except clinical.ModelOutputError as error:

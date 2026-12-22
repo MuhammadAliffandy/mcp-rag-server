@@ -30,9 +30,11 @@ ARCHIVE_NAME = 'ColonoSense_2026-02-11_62_reports_RAG_revised_for_clinical_revie
 MISSING_DATA_FLAG = 'Vaccination history and serology results are not recorded.'
 PREVIOUS_REPAIR_CODE = 'a34a2abce61f75a302bf76b0ec39a42adcce7f43743c74a706d27f27ae6cc543'
 PRE_ACCEPTANCE_REPAIR_CODE = 'e75ee6d43e2eec6b719488de5cac55f9534cfe969c9029b4ea297f61399b4995'
+PRE_TIMING_REPAIR_CODE = 'bc47c7cc81d98a10769e1f525917ab9ec304508c1a7243330605f7b9258dbbe4'
 PROSE_LIMITS = {'screening': 620, 'vaccination': 620, 'rationale': 320}
 FIELDS = (*PROSE_LIMITS, 'evidence')
-TIMING = re.compile(r'\b(?:before|during|after|baseline|annual\w*|at diagnosis|now|at the next|prior to|when)\b', re.I)
+TIMING = re.compile(r'\b(?:before|during|after|baseline|annual\w*|at diagnosis|now|at the next|prior to|when|yearly|'
+                    r'each (?:autumn|fall|year)|every|at (?:routine|regular|scheduled) (?:clinic )?visits?)\b', re.I)
 FIELD_INSTRUCTIONS = {
     'screening': 'In one or two complete sentences, name the relevant infection screening tests and when to consider them. Use the patient context and the cited guidelines.',
     'vaccination': 'In one or two complete sentences, name individual vaccine types supported by the excerpts and when to review or give them. Keep eligibility conditional when history is unavailable.',
@@ -62,9 +64,10 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def retrieve_q44(directory=ROOT / 'internal_docs/Guidelines as RAG'):
+def retrieve_q44(directory=ROOT / 'internal_docs/Guidelines as RAG', *, additional_anchors=None):
     passages = []
     for prefix, anchors in SOURCE_ANCHORS.items():
+        anchors = [*anchors, *(additional_anchors or {}).get(prefix, ())]
         filename, = [name for name in REFERENCES if name.startswith(prefix)]
         reader = PdfReader(Path(directory) / filename)
         pages = [reader.pages[page - 1].extract_text() or '' for page, _ in anchors]
@@ -211,7 +214,28 @@ def call_model(model, prompt, payload):
     return parsed
 
 
-def repair_fields(model, payload, draft, passages, catalogue, progress, *, guidance='', check=None):
+def render_timed_recommendation(value):
+    if not isinstance(value, dict) or set(value) != {'recommendation', 'timing'}:
+        raise ValueError('Return both recommendation and timing')
+    parts = []
+    for key, limit in (('recommendation', 220), ('timing', 130)):
+        part = value[key]
+        if not isinstance(part, str) or not 6 <= len(part.strip()) <= limit or '\n' in part or '\r' in part:
+            raise ValueError(f'Write a short, complete {key} clause')
+        part = plain_report_text(part.strip(), key)
+        if (part.endswith('...') or (len(part) == limit and not part.endswith(('.', '!', '?')))
+                or re.search(r'\b(?:and|or|the|to|for|with|as|before|during|after|of|in|at)[.!?]?$', part, re.I)):
+            raise ValueError(f'Complete the {key} clause')
+        parts.append(part.rstrip('.!?'))
+    recommendation, timing = parts
+    if not TIMING.search(timing):
+        raise ValueError('Give an explicit time or interval in timing')
+    if re.match(r'^(?:before|during|after|at|when|annually|yearly|each|every|prior to)\b', timing, re.I) and ',' not in timing:
+        return f'{recommendation} {timing[:1].lower()}{timing[1:]}.'
+    return f'{recommendation}. {timing[:1].upper()}{timing[1:]}.'
+
+
+def repair_fields(model, payload, draft, passages, catalogue, progress, *, guidance='', check=None, timed_recovery=False):
     # Preserve safe fields from the completed object. A one-field grammar gives
     # Ollama a separate output slot and explicit instruction for each failure.
     accepted = {}
@@ -234,19 +258,33 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
         definition = schema['json_schema']['schema']
         definition['properties'] = {field: definition['properties'][field]}
         definition['required'] = [field]
-        bound = model.bind(response_format=schema, max_tokens=512)
+        timed = timed_recovery and field in {'screening', 'vaccination'}
+        if timed:
+            definition['properties'][field] = dict(
+                type='object', additionalProperties=False, required=['recommendation', 'timing'],
+                properties={'recommendation': dict(type='string', minLength=12, maxLength=220),
+                            'timing': dict(type='string', minLength=6, maxLength=130)})
+        bound = model.bind(response_format=schema, max_tokens=256 if timed else 512)
         require_timing = (field in {'screening', 'vaccination'}
                           and not any(TIMING.search(accepted.get(key, '')) for key in ('screening', 'vaccination')))
         progress(f'Q4.4 targeted retry for {field}: {reason}')
         for attempt in range(1, 4):
             try:
-                instruction = ('Use only the patient context and adult guideline excerpts. Return only the requested JSON field. '
-                               + FIELD_INSTRUCTIONS[field] + ' Correct this issue: ' + reason + '. ' + guidance)
+                if timed:
+                    instruction = ('Use only the patient context and adult guideline excerpts. Return the requested JSON object. '
+                                   'In recommendation, state one short actionable recommendation with a named test or vaccine, '
+                                   'keeping eligibility conditional when appropriate. Write under 150 characters. In timing, '
+                                   'write its specific timing or interval in under 80 characters. Do not repeat the recommendation '
+                                   'or combine timing for unrelated recommendations. End punctuation is optional. '
+                                   'Correct this issue: ' + reason + '.')
+                else:
+                    instruction = ('Use only the patient context and adult guideline excerpts. Return only the requested JSON field. '
+                                   + FIELD_INSTRUCTIONS[field] + ' Correct this issue: ' + reason + '. ' + guidance)
                 context = {**payload, 'accepted_prose_for_consistency': {k: v for k, v in accepted.items() if k in PROSE_LIMITS}}
                 parsed = call_model(bound, instruction, context)
                 if set(parsed) != {field}:
                     raise ValueError(f'Return only the {field} field')
-                value = parsed[field]
+                value = render_timed_recommendation(parsed[field]) if timed else parsed[field]
                 if field == 'evidence':
                     check_evidence(value, passages, catalogue)
                 else:
@@ -266,7 +304,7 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
     return accepted
 
 
-def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', check=None):
+def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', check=None, timed_recovery=False):
     bound = model.bind(response_format=question_format(passages, catalogue), max_tokens=2500)
     instructions = INSTRUCTIONS + ('\n' + guidance if guidance else '')
     correction = ''
@@ -288,7 +326,8 @@ def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', 
     else:
         parsed = {}
     try:
-        return repair_fields(model, payload, parsed, passages, catalogue, progress, guidance=guidance, check=check)
+        return repair_fields(model, payload, parsed, passages, catalogue, progress, guidance=guidance, check=check,
+                             timed_recovery=timed_recovery)
     except ModelOutputError:
         raise
     except ValueError as error:
@@ -341,7 +380,7 @@ def run_repair(output_dir, model, progress=print):
         payload = build_payload(summaries[pid], blocks, passages, catalogue)
         identity = digest(dict(fingerprint=fingerprint, payload=payload))
         compatible = {digest(dict(fingerprint={**fingerprint, 'code': code}, payload=payload))
-                      for code in (PREVIOUS_REPAIR_CODE, PRE_ACCEPTANCE_REPAIR_CODE)}
+                      for code in (PREVIOUS_REPAIR_CODE, PRE_ACCEPTANCE_REPAIR_CODE, PRE_TIMING_REPAIR_CODE)}
         cache = output / 'q44_checkpoints' / f'Patient_{pid}.json'
         progress(f'Patient {pid}: Q4.4 retrieval and generation')
         try:
