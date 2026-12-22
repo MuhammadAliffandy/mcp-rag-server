@@ -189,6 +189,37 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         self.assertIn('For proposed therapy', guidance['text'])
         self.assertIsNone(repair.q44_tb_review(catalogue, self.summary, self.blocks))
 
+    def test_revise_draft_repairs_only_follow_up_findings_from_the_verified_draft(self):
+        reports = {
+            1: {'blocks': {'Q4.2': {'answer': 'No.'},
+                           'Q5.1': {'answer': 'Use the documented diet.', 'rationale': 'Crohn’s disease context.'}}},
+            2: {'blocks': {'Q4.2': {'answer': 'Yes, check infliximab levels.'},
+                           'Q5.1': {'answer': 'Use the documented diet.', 'rationale': 'UC context.'}}},
+            3: {'blocks': {'Q4.2': {'answer': 'No.'},
+                           'Q5.1': {'answer': 'Use the documented diet.', 'rationale': 'UC context.'}}},
+        }
+        summaries = {pid: self.summary for pid in reports}
+        model = SimpleNamespace(runtime_profile=lambda: {'model': 'fixture'})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'clinical_acceptance'
+            root.mkdir()
+            (root / 'latest_batch.json').write_text('{"path": "batch-945vet4l"}')
+            with patch.object(repair, 'audited_archive_sha', return_value='a' * 64), \
+                 patch.object(repair, 'load_verified_reports', return_value=(reports, summaries)) as load, \
+                 patch.object(repair, 'select_passages', return_value={}), \
+                 patch.object(repair, 'repair_patient') as regenerate, \
+                 patch.object(repair, 'publish', return_value={'status': 'COMPLETE'}) as publish:
+                result = repair.run_acceptance(directory, model, revise_draft=True, progress=lambda _: None)
+        self.assertEqual(result['status'], 'COMPLETE')
+        self.assertEqual(load.call_args.kwargs['source'].name, 'batch-945vet4l')
+        self.assertEqual([call.args[:2] for call in regenerate.call_args_list], [(1, ('Q5.1',)), (2, ('Q4.2',))])
+        self.assertEqual(set(publish.call_args.args[1]), {1, 2, 3})
+
+    def test_uc_diet_requires_applicable_rationale(self):
+        with self.assertRaisesRegex(ValueError, 'applicable to ulcerative colitis'):
+            repair.validate_repair(dict(answer='Use the documented diet.', rationale='See Crohn’s disease.', evidence=[]),
+                                   self.summary, self.blocks, 'Q5.1', 1)
+
     def test_migrates_verified_previous_pilot_checkpoint(self):
         report = {'blocks': {'Q4.2': {'answer': 'Original'}, 'Q4.4': {'answer': 'Original'}}}
         questions = ('Q4.2', 'Q4.4')

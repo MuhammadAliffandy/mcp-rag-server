@@ -25,6 +25,7 @@ PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE = '1adfb16131f2f2a89143dbf4834adb6e98067ca3
 PRE_WEB_POLICY_ACCEPTANCE_CODE = '48ab0620447640c1acf7ca33ecfb9d1802aae347868961b007725d2412f8a49e'
 PRE_WEB_POLICY_REPORT_CODE = 'a13fcb46c6124e702077c190a74cda9d222c01b16bdc33311837c11cd8f5396f'
 PRE_TB_ACCEPTANCE_CODE = '6a5848fcfa45c4376fe4974564bbe74656eb3952fcbe701da809d71a165de0f3'
+PRE_DRAFT_REVISION_CODE = '851a5578b02c3e91958a4f4a71daaf094b85c16e5c6a9dcbc057db4fcc4b81be'
 Q44_ADULT_VACCINATION_ANCHORS = {'Tier 1_IM_AGA_1_': [(2, 'best practice advice 8:')]}
 EXPECTED_4 = 'escalate to advanced therapy'
 SOURCE_PATH = ROOT / 'internal_docs/Guidelines as RAG'
@@ -92,8 +93,9 @@ def read_plan(path):
     return data['archive_sha256'], targets
 
 
-def audited_archive_sha(output):
-    audit = json.loads((Path(output) / 'rag_q44_repair/archive_audit.json').read_text())
+def audited_archive_sha(output, source=None):
+    source = Path(source) if source is not None else Path(output) / 'rag_q44_repair'
+    audit = json.loads((source / 'archive_audit.json').read_text())
     checksum = audit['archive_sha256']
     if (audit['status'] != 'PASS' or not audit['manifest_checked']
             or audit['verified_reports'] != len(PATIENT_IDS) or audit['matched_word_hashes'] != len(PATIENT_IDS)
@@ -102,8 +104,8 @@ def audited_archive_sha(output):
     return checksum
 
 
-def load_verified_reports(output, dataset, archive_sha):
-    source = Path(output) / 'rag_q44_repair'
+def load_verified_reports(output, dataset, archive_sha, source=None):
+    source = Path(source) if source is not None else Path(output) / 'rag_q44_repair'
     manifest = json.loads((source / 'batch_manifest.json').read_text())
     filename = manifest['archive']
     if Path(filename).name != filename:
@@ -231,6 +233,39 @@ def measurements(text):
             .replace('–', '-').replace('to', '-') for match in TDM_MEASUREMENT.finditer(text)}
 
 
+def unsupported_infliximab_tdm(answer, summary):
+    recorded = ' '.join(med['name'] for med in summary['current_medications'])
+    plain = normalize(answer)
+    return bool(plain.startswith('yes') and 'infliximab' in plain and not re.search(
+        r'infliximab|remicade|inflectra|renflexis|remsima|flixabi|avsola|zessly', recorded, re.I))
+
+
+def crohn_diet_material(block):
+    return bool(re.search(r'\bCrohn', f'{block["answer"]} {block["rationale"]}', re.I))
+
+
+def select_draft_corrections(reports, summaries):
+    targets = {}
+    for patient, report in sorted(reports.items()):
+        blocks = report['blocks']
+        questions = []
+        if unsupported_infliximab_tdm(blocks['Q4.2']['answer'], summaries[patient]):
+            questions.append('Q4.2')
+        if crohn_diet_material(blocks['Q5.1']):
+            questions.append('Q5.1')
+        if questions:
+            targets[patient] = tuple(questions)
+    return targets
+
+
+def latest_review_draft(output):
+    directory = Path(output) / 'clinical_acceptance'
+    name = json.loads((directory / 'latest_batch.json').read_text())['path']
+    if not isinstance(name, str) or not re.fullmatch(r'batch-[a-z0-9_]+', name):
+        raise ValueError('Invalid location for the audited review draft')
+    return directory / name
+
+
 def data_lines(summary, blocks, question, answer):
     lines = clinical.patient_data(summary, question)
     if question == 'Q2.3':
@@ -340,9 +375,7 @@ def validate_repair(output, summary, blocks, question, patient):
         if not re.match(r'^(?:yes|no)\b', answer, re.I) or re.search(
                 r'target drug level value and unit|\bor\s*:\s*no\b', answer, re.I):
             raise ValueError('Give one supported Yes or No without unresolved template wording')
-        recorded = ' '.join(med['name'] for med in summary['current_medications'])
-        if plain.startswith('yes') and 'infliximab' in plain and not re.search(
-                r'infliximab|remicade|inflectra|renflexis|remsima|flixabi|avsola|zessly', recorded, re.I):
+        if unsupported_infliximab_tdm(answer, summary):
             raise ValueError('Do not recommend infliximab TDM without documented current infliximab')
         quotes = ' '.join(entry['quote'] for entry in output['evidence'])
         if measurements(answer) - measurements(quotes):
@@ -355,8 +388,11 @@ def validate_repair(output, summary, blocks, question, patient):
             validate_prose_field(field, value)
             validate_q44_context(field, value, summary, blocks)
         validate_q44_context('rationale', rationale, summary, blocks)
-    if question == 'Q5.1' and plain == 'this patient is encouraged to have more foods and less foods':
-        raise ValueError('Name food examples supported by the excerpt')
+    if question == 'Q5.1':
+        if plain == 'this patient is encouraged to have more foods and less foods':
+            raise ValueError('Name food examples supported by the excerpt')
+        if crohn_diet_material(output):
+            raise ValueError('Keep diet advice and rationale applicable to ulcerative colitis')
     if question == 'Q5.3' and summary['smoking'] != 'current smoker' and re.search(
             r'\b(?:the patient|she|he) should (?:quit|stop) smoking\b', answer, re.I):
         raise ValueError('Do not instruct a non-current smoker to quit smoking')
@@ -498,9 +534,19 @@ def publish(output, reports, targets, archive_sha, full, progress):
     return dict(status='COMPLETE', output=str(destination))
 
 
-def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
-    archive_sha, targets = read_plan(plan) if plan is not None else (audited_archive_sha(output_dir), None)
-    reports, summaries = load_verified_reports(output_dir, ClinicalDataset(), archive_sha)
+def run_acceptance(output_dir, model, plan=None, full=False, progress=print, revise_draft=False):
+    if revise_draft:
+        source = latest_review_draft(output_dir)
+        archive_sha = audited_archive_sha(output_dir, source=source)
+        reports, summaries = load_verified_reports(output_dir, ClinicalDataset(), archive_sha, source=source)
+        targets = select_draft_corrections(reports, summaries)
+        if not targets:
+            progress(f'The latest audit-verified draft has no matching follow-up corrections: {source}')
+            return dict(status='COMPLETE', output=str(source))
+        full = True
+    else:
+        archive_sha, targets = read_plan(plan) if plan is not None else (audited_archive_sha(output_dir), None)
+        reports, summaries = load_verified_reports(output_dir, ClinicalDataset(), archive_sha)
     output = Path(output_dir) / 'clinical_acceptance'
     output.mkdir(mode=0o700, exist_ok=True)
     if targets is None:
@@ -522,6 +568,7 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     selected = with_current_q44_sources(selected)
     inputs = {**inputs, 'sources': selected}
     previous_fingerprints = (
+        digest(dict(**inputs, code=[PRE_DRAFT_REVISION_CODE, *shared_code, sha(Path(q44.__file__))])),
         digest(dict(**inputs, code=[PRE_TB_ACCEPTANCE_CODE, *shared_code, sha(Path(q44.__file__))])),
         digest(dict(**inputs, code=[PRE_WEB_POLICY_ACCEPTANCE_CODE, *previous_shared_code, q44.PRE_WEB_POLICY_REPAIR_CODE])),
         digest(dict(**inputs, code=[PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE, *previous_shared_code,
@@ -535,7 +582,8 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     progress(f'Acceptance mode {"batch" if full else "pilot"}: {len(patients)} patients; '
              f'{sum(len(targets[p]) for p in patients)} selected questions.')
     failures = []
-    status_file = output / ('latest_full_failures.json' if full else 'latest_pilot_failures.json')
+    status_file = output / ('latest_draft_fix_failures.json' if revise_draft else
+                            'latest_full_failures.json' if full else 'latest_pilot_failures.json')
     for patient in patients:
         checkpoint = output / 'checkpoints' / f'{fingerprint}-{patient}.json'
         try:

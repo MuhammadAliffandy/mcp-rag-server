@@ -351,7 +351,8 @@ def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical
         if acceptance_plan is not None or clinical_acceptance is not None:
             from repair_clinical_acceptance import run_acceptance
             return run_acceptance(output_dir, model, acceptance_plan,
-                                  full=acceptance_full or clinical_acceptance == 'full', progress=log)
+                                  full=acceptance_full or clinical_acceptance == 'full', progress=log,
+                                  revise_draft=clinical_acceptance == 'revise-draft')
         return supervise(output_dir=output_dir,model=model,progress=log)
     finally:
         log('Stopping only the private server created by this job; checkpoints, cache and logs retained.')
@@ -378,7 +379,7 @@ def main():
                        help='Use DGX RAG to repair the 42 audited Q4.4 blocks and export a separate 62-report ZIP')
     modes.add_argument('--acceptance-plan', type=Path,
                        help='Use RAG to regenerate only the blocks in an audited acceptance plan, starting with its pilot')
-    modes.add_argument('--clinical-acceptance', choices=('pilot', 'full'),
+    modes.add_argument('--clinical-acceptance', choices=('pilot', 'full', 'revise-draft'),
                        help='Derive the repair plan from the audited reports on this DGX and generate a review draft')
     parser.add_argument('--acceptance-full', action='store_true',
                         help='Continue from the verified acceptance pilot to the full review draft')
