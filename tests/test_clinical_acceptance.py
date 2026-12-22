@@ -131,7 +131,7 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         def bind(response_format, **kwargs):
             required = response_format['json_schema']['schema']['required']
             requested.append(required)
-            content = draft if 'vaccination' in required else {
+            content = {**draft, 'rationale': response_format['json_schema']['schema']['properties']['rationale']['enum'][0]} if 'vaccination' in required else {
                 'screening': dict(recommendation='The fixture mentions an IGRA', timing='at baseline')}
             return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(content), response_metadata={'done_reason': 'stop'}))
 
@@ -175,7 +175,7 @@ class ClinicalAcceptanceTests(unittest.TestCase):
         def bind(response_format, max_tokens):
             schema = response_format['json_schema']['schema']
             schemas.append(schema)
-            response = draft if 'screening' in schema['required'] else {
+            response = {**draft, 'rationale': schema['properties']['rationale']['enum'][0]} if 'screening' in schema['required'] else {
                 'vaccination': {'recommendation': 'Review eligibility for an inactivated influenza vaccine', 'timing': 'each year'}}
             return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(response), response_metadata={'done_reason': 'stop'}))
 
@@ -188,6 +188,33 @@ class ClinicalAcceptanceTests(unittest.TestCase):
                          'Review eligibility for an inactivated influenza vaccine each year.'])
         self.assertEqual([entry['quote'] for entry in result['evidence']],
                          [catalogue[choice['quote_id']]['quote'] for choice in choices.values()])
+
+    def test_capped_q44_rationale_recovers_by_selecting_verified_evidence(self):
+        passages = repair.retrieve_q44(additional_anchors=repair.Q44_ADULT_VACCINATION_ANCHORS)
+        catalogue = repair.q44.evidence_catalogue(passages)
+        evidence_slots = repair.q44.question_format(passages, catalogue)['json_schema']['schema']['properties']['evidence']
+        draft = dict(screening='The fixture mentions hepatitis B screening at baseline.',
+                     vaccination='The fixture mentions an influenza vaccine annually.', rationale='x' * 320,
+                     evidence={key: {'quote_id': value['properties']['quote_id']['enum'][0]}
+                               for key, value in evidence_slots['properties'].items()})
+        requested = []
+
+        def bind(response_format, max_tokens):
+            schema = response_format['json_schema']['schema']
+            required = schema['required']
+            requested.append((required, max_tokens))
+            choices = schema['properties']['rationale']['enum']
+            self.assertTrue(all(quote_id in catalogue for quote_id in choices))
+            response = draft if 'screening' in required else {'rationale': choices[0]}
+            return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(response), response_metadata={'done_reason': 'stop'}))
+
+        model = SimpleNamespace(bind=bind, runtime_profile=lambda: {'model': 'fixture'})
+        blocks = {**deepcopy(self.blocks), 'Q4.4': {'heading': 'Q4.4 Fixture', 'flags': []}}
+        result = repair.regenerate(model, 'Q4.4', self.summary, blocks, passages, 1, lambda _: None)
+        self.assertEqual(requested, [(['screening', 'vaccination', 'rationale', 'evidence'], 2500), (['rationale'], 64)])
+        self.assertIn(result['rationale_source']['quote'], result['rationale'])
+        self.assertEqual(result['answer'].splitlines(), [draft['screening'], draft['vaccination']])
+        self.assertLess(len(result['rationale']), 320)
 
 
 if __name__ == '__main__':

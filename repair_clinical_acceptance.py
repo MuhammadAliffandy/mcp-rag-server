@@ -20,6 +20,7 @@ from repair_q44_rag import MISSING_DATA_FLAG, retrieve_q44, sha, validate_prose_
 PILOT = (4, 8, 12, 61)
 PRE_STRUCTURED_Q44_ACCEPTANCE_CODE = '4b2164382cda6518d65e6f489ebed044328670c528fe24e8bbc0c740c9c3af4c'
 PRE_TIMING_ACCEPTANCE_CODE = '9fd894d0ff047de934d7ad27916332ed9ea93af3c7bbc49ad3d0200bafc0b957'
+PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE = '1adfb16131f2f2a89143dbf4834adb6e98067ca33b3a86c60abb787f29915cf8'
 Q44_ADULT_VACCINATION_ANCHORS = {'Tier 1_IM_AGA_1_': [(2, 'best practice advice 8:')]}
 EXPECTED_4 = 'escalate to advanced therapy'
 SOURCE_PATH = ROOT / 'internal_docs/Guidelines as RAG'
@@ -255,6 +256,29 @@ def validate_q44_context(field, value, summary, blocks):
         raise ValueError('Do not describe the patient as receiving absent immunosuppressive therapy')
 
 
+def q44_rationale_choices(catalogue, summary, blocks):
+    classes = ', '.join(sorted({med['drug_class'] for med in summary['current_medications']}))
+    context = f'Current medication classes include {classes}.' if classes else 'Current medication is not recorded.'
+    if current_or_proposed_immune_therapy(summary, blocks) and not any(
+            med['drug_class'] in CURRENT_IMMUNE_CLASSES for med in summary['current_medications']):
+        context += ' A therapy change is proposed.'
+    choices = {}
+    for quote_id, entry in catalogue.items():
+        quote = entry['quote'].lstrip('► ')
+        if not re.match(r'^[A-Z]', quote):
+            continue
+        text = f'{context} The guideline states, “{quote}” [{entry["citation"]}].'
+        try:
+            q44.complete_prose(text, 'Rationale', q44.PROSE_LIMITS['rationale'])
+            validate_q44_context('rationale', text, summary, blocks)
+        except ValueError:
+            continue
+        choices[quote_id] = text
+    if not choices:
+        raise clinical.ModelOutputError('Q4.4: no complete guideline excerpt fits the rationale field')
+    return choices
+
+
 def validate_repair(output, summary, blocks, question, patient):
     answer = output['answer']
     rationale = output['rationale']
@@ -314,11 +338,13 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
             validate_q44_context(field, value, summary, blocks)
 
         catalogue = q44.evidence_catalogue(passages)
+        rationale_choices = q44_rationale_choices(catalogue, summary, blocks)
         payload = {**q44.build_payload(summary, blocks, passages, catalogue), **payload}
         progress('Q4.4: requesting separate structured screening and vaccination fields')
         raw = q44.generate_q44(model, payload, passages, catalogue, progress, guidance=GUIDANCE[question], check=check,
-                               timed_recovery=True)
-        output = q44.validate_response(raw, passages, catalogue, check)
+                               timed_recovery=True, rationale_choices=rationale_choices)
+        output = q44.validate_response(raw, passages, catalogue, check, rationale_choices)
+        output['rationale_source'] = catalogue[raw['rationale']]
     else:
         for attempt in range(2):
             output = clinical.request_model_output(model, instructions, payload, passages, question, progress=progress)
@@ -432,8 +458,11 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     )
     if 'Q4.4' in selected:
         selected = {**selected, 'Q4.4': retrieve_q44(SOURCE_PATH, additional_anchors=Q44_ADULT_VACCINATION_ANCHORS)}
-    fingerprint = digest(dict(archive=archive_sha, model=inputs['model'], sources=selected,
-                              code=[sha(Path(__file__)), *shared_code, sha(Path(q44.__file__))]))
+    inputs = {**inputs, 'sources': selected}
+    recent = digest(dict(**inputs, code=[PRE_RATIONALE_CHOICE_ACCEPTANCE_CODE, *shared_code,
+                                        q44.PRE_RATIONALE_CHOICE_REPAIR_CODE]))
+    previous_fingerprints = (recent, *previous_fingerprints)
+    fingerprint = digest(dict(**inputs, code=[sha(Path(__file__)), *shared_code, sha(Path(q44.__file__))]))
     pilot = tuple(p for p in PILOT if p in targets) or tuple(sorted(targets)[:len(PILOT)])
     remaining = tuple(p for p in sorted(targets) if p not in pilot)
     patients = pilot + remaining if full else pilot

@@ -31,6 +31,7 @@ MISSING_DATA_FLAG = 'Vaccination history and serology results are not recorded.'
 PREVIOUS_REPAIR_CODE = 'a34a2abce61f75a302bf76b0ec39a42adcce7f43743c74a706d27f27ae6cc543'
 PRE_ACCEPTANCE_REPAIR_CODE = 'e75ee6d43e2eec6b719488de5cac55f9534cfe969c9029b4ea297f61399b4995'
 PRE_TIMING_REPAIR_CODE = 'bc47c7cc81d98a10769e1f525917ab9ec304508c1a7243330605f7b9258dbbe4'
+PRE_RATIONALE_CHOICE_REPAIR_CODE = '8ddbb4b96e3df62b9ebec876204cc03e94c2bc661362a6e6bca63af6541b87b9'
 PROSE_LIMITS = {'screening': 620, 'vaccination': 620, 'rationale': 320}
 FIELDS = (*PROSE_LIMITS, 'evidence')
 TIMING = re.compile(r'\b(?:before|during|after|baseline|annual\w*|at diagnosis|now|at the next|prior to|when|yearly|'
@@ -110,7 +111,7 @@ def evidence_catalogue(passages):
     return catalogue
 
 
-def question_format(passages, catalogue):
+def question_format(passages, catalogue, rationale_choices=None):
     response = report_response_format(passages, category=QUESTION)
     schema = response['json_schema']['schema']
     props = schema['properties']
@@ -118,6 +119,8 @@ def question_format(passages, catalogue):
     props.pop('flags')
     for key, maximum in PROSE_LIMITS.items():
         props[key] = dict(type='string', minLength=12, maxLength=maximum)
+    if rationale_choices is not None:
+        props['rationale'] = dict(type='string', enum=list(rationale_choices))
     for index, passage in enumerate(passages, 1):
         slot = props['evidence']['properties'][f'S{index}']
         slot['properties'] = {'quote_id': dict(type='string', enum=[key for key, value in catalogue.items()
@@ -186,10 +189,19 @@ def check_evidence(value, passages, catalogue):
     validate_model_output(resolve_evidence_selections(fixture, catalogue), passages)
 
 
-def validate_response(response_data, passages, catalogue, check=None):
+def resolve_prose_field(field, value, check, rationale_choices):
+    if field == 'rationale' and rationale_choices is not None:
+        if not isinstance(value, str) or value not in rationale_choices:
+            raise ValueError('Select one permitted quote ID for the rationale')
+        value = rationale_choices[value]
+    return validate_prose_field(field, value, check)
+
+
+def validate_response(response_data, passages, catalogue, check=None, rationale_choices=None):
     if not isinstance(response_data, dict) or set(response_data) != set(FIELDS):
         raise ValueError('Expected four required Q4.4 fields')
-    screening, vaccination, rationale = [validate_prose_field(key, response_data[key], check) for key in PROSE_LIMITS]
+    screening, vaccination, rationale = [resolve_prose_field(key, response_data[key], check, rationale_choices)
+                                         for key in PROSE_LIMITS]
     answer = screening + '\n' + vaccination
     if not TIMING.search(answer):
         raise ValueError('Include when to screen or vaccinate')
@@ -235,7 +247,8 @@ def render_timed_recommendation(value):
     return f'{recommendation}. {timing[:1].upper()}{timing[1:]}.'
 
 
-def repair_fields(model, payload, draft, passages, catalogue, progress, *, guidance='', check=None, timed_recovery=False):
+def repair_fields(model, payload, draft, passages, catalogue, progress, *, guidance='', check=None,
+                  timed_recovery=False, rationale_choices=None):
     # Preserve safe fields from the completed object. A one-field grammar gives
     # Ollama a separate output slot and explicit instruction for each failure.
     accepted = {}
@@ -245,7 +258,7 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
             if field == 'evidence':
                 check_evidence(draft.get(field), passages, catalogue)
             else:
-                validate_prose_field(field, draft.get(field), check)
+                resolve_prose_field(field, draft.get(field), check, rationale_choices)
             accepted[field] = draft[field]
         except ValueError as error:
             failures[field] = str(error)
@@ -254,17 +267,19 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
         accepted.pop('screening')
 
     for field, reason in failures.items():
-        schema = question_format(passages, catalogue)
+        schema = question_format(passages, catalogue, rationale_choices)
         definition = schema['json_schema']['schema']
         definition['properties'] = {field: definition['properties'][field]}
         definition['required'] = [field]
         timed = timed_recovery and field in {'screening', 'vaccination'}
+        evidence_rationale = rationale_choices is not None and field == 'rationale'
         if timed:
             definition['properties'][field] = dict(
                 type='object', additionalProperties=False, required=['recommendation', 'timing'],
                 properties={'recommendation': dict(type='string', minLength=12, maxLength=220),
                             'timing': dict(type='string', minLength=6, maxLength=130)})
-        bound = model.bind(response_format=schema, max_tokens=256 if timed else 512)
+        limit = 64 if evidence_rationale else 256 if timed else 512
+        bound = model.bind(response_format=schema, max_tokens=limit)
         require_timing = (field in {'screening', 'vaccination'}
                           and not any(TIMING.search(accepted.get(key, '')) for key in ('screening', 'vaccination')))
         progress(f'Q4.4 targeted retry for {field}: {reason}')
@@ -277,6 +292,9 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
                                    'write its specific timing or interval in under 80 characters. Do not repeat the recommendation '
                                    'or combine timing for unrelated recommendations. End punctuation is optional. '
                                    'Correct this issue: ' + reason + '.')
+                elif evidence_rationale:
+                    instruction = ('For rationale, return exactly one allowed quote ID. Pick the guideline excerpt that best '
+                                   'supports the accepted recommendation in this recorded treatment context. Return only JSON.')
                 else:
                     instruction = ('Use only the patient context and adult guideline excerpts. Return only the requested JSON field. '
                                    + FIELD_INSTRUCTIONS[field] + ' Correct this issue: ' + reason + '. ' + guidance)
@@ -288,7 +306,7 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
                 if field == 'evidence':
                     check_evidence(value, passages, catalogue)
                 else:
-                    validate_prose_field(field, value, check)
+                    resolve_prose_field(field, value, check, rationale_choices)
                     if require_timing and not TIMING.search(value):
                         raise ValueError(f'Include when to review or perform {field}')
                 accepted[field] = value
@@ -300,13 +318,16 @@ def repair_fields(model, payload, draft, passages, catalogue, progress, *, guida
                 progress(f'Q4.4 {field} attempt {attempt}/3 rejected: {reason}')
         else:
             raise ModelOutputError(f'Q4.4 {field} failed three targeted attempts')
-    validate_response(accepted, passages, catalogue, check)
+    validate_response(accepted, passages, catalogue, check, rationale_choices)
     return accepted
 
 
-def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', check=None, timed_recovery=False):
-    bound = model.bind(response_format=question_format(passages, catalogue), max_tokens=2500)
+def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', check=None, timed_recovery=False,
+                 rationale_choices=None):
+    bound = model.bind(response_format=question_format(passages, catalogue, rationale_choices), max_tokens=2500)
     instructions = INSTRUCTIONS + ('\n' + guidance if guidance else '')
+    if rationale_choices is not None:
+        instructions += '\nFor the rationale field, select one eligible quote ID that supports your answer. Do not write free text in that field.'
     correction = ''
     for attempt in range(1, 3):
         try:
@@ -318,7 +339,7 @@ def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', 
             correction = '\nCorrection: ' + str(error) + '. Rewrite briefly from the same source excerpts.'
             continue
         try:
-            validate_response(parsed, passages, catalogue, check)
+            validate_response(parsed, passages, catalogue, check, rationale_choices)
             return parsed
         except ValueError as error:
             progress(f'Q4.4 full response needs field repair: {error}')
@@ -327,7 +348,7 @@ def generate_q44(model, payload, passages, catalogue, progress, *, guidance='', 
         parsed = {}
     try:
         return repair_fields(model, payload, parsed, passages, catalogue, progress, guidance=guidance, check=check,
-                             timed_recovery=timed_recovery)
+                             timed_recovery=timed_recovery, rationale_choices=rationale_choices)
     except ModelOutputError:
         raise
     except ValueError as error:
@@ -380,7 +401,8 @@ def run_repair(output_dir, model, progress=print):
         payload = build_payload(summaries[pid], blocks, passages, catalogue)
         identity = digest(dict(fingerprint=fingerprint, payload=payload))
         compatible = {digest(dict(fingerprint={**fingerprint, 'code': code}, payload=payload))
-                      for code in (PREVIOUS_REPAIR_CODE, PRE_ACCEPTANCE_REPAIR_CODE, PRE_TIMING_REPAIR_CODE)}
+                      for code in (PREVIOUS_REPAIR_CODE, PRE_ACCEPTANCE_REPAIR_CODE, PRE_TIMING_REPAIR_CODE,
+                                   PRE_RATIONALE_CHOICE_REPAIR_CODE)}
         cache = output / 'q44_checkpoints' / f'Patient_{pid}.json'
         progress(f'Patient {pid}: Q4.4 retrieval and generation')
         try:
