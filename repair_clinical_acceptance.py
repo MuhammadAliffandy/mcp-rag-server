@@ -13,10 +13,12 @@ from PineBioML.clinical import ClinicalDataset, ROOT
 from PineBioML.report import clinical_report as clinical
 from PineBioML.report.checkpoints import digest, load_checkpoint, save_checkpoint
 from PineBioML.report.source_references import preflight_references, reviewed_reference
+import repair_q44_rag as q44
 from repair_q44_rag import MISSING_DATA_FLAG, retrieve_q44, sha, validate_prose_field
 
 
 PILOT = (4, 8, 12, 61)
+PRE_STRUCTURED_Q44_ACCEPTANCE_CODE = '4b2164382cda6518d65e6f489ebed044328670c528fe24e8bbc0c740c9c3af4c'
 EXPECTED_4 = 'escalate to advanced therapy'
 SOURCE_PATH = ROOT / 'internal_docs/Guidelines as RAG'
 GUIDANCE = {
@@ -26,9 +28,9 @@ GUIDANCE = {
             'If the excerpts do not support TDM for that current medication, say so. Any drug level and unit must match a cited excerpt exactly.',
     'Q4.3': 'Discuss monitoring for current medication, with one sentence per drug. Tie any recommendation about past treatment to recorded exposure. '
             'If a test or interval is not supported by the excerpts, state the gap.',
-    'Q4.4': 'Use exactly two short paragraphs separated by a newline. First give named infection screening tests relevant to the current therapy or the '
+    'Q4.4': 'Use separate screening and vaccination fields, with one paragraph per field. Give named infection screening tests relevant to the current therapy or the '
             'conditional proposed therapy and when they apply. If relevant, address TB screening and when to review or perform it. '
-            'Second give named, applicable vaccines and explicit timing. Make eligibility conditional when records are missing. '
+            'Give named, applicable vaccines and explicit timing. Make eligibility conditional when records are missing. '
             'Distinguish a conditional treatment option from current treatment. Do not assume vaccination history or serology. '
             'Keep the rationale consistent with the provided remission states. Omit unrelated preventive care.',
     'Q5.1': 'Use applicable adult ulcerative colitis evidence. State concrete food examples when supported by the excerpts.',
@@ -236,6 +238,21 @@ def context_for(summary, blocks, question):
                 index_date=summary['index_date'], disease='ulcerative colitis')
 
 
+def validate_q44_context(field, value, summary, blocks):
+    if '\n' in value or '\r' in value:
+        raise ValueError(f'Write one paragraph in the {field} field')
+    if field in {'screening', 'vaccination'} and not (TIMING.search(value) or re.search(r'\byearly\b', value, re.I)):
+        raise ValueError(f'State when {field} is indicated for the recorded context')
+    if re.search(r'\b(?:depression|anxiety)\b', value, re.I):
+        raise ValueError('Keep the answer within infection screening and vaccination')
+    immune = current_or_proposed_immune_therapy(summary, blocks)
+    if field == 'screening' and immune and not TB.search(value):
+        raise ValueError('Address TB screening for the documented current or proposed immune-modifying treatment')
+    if field == 'rationale' and not immune and re.search(
+            r'\b(?:is receiving|is on|is currently taking) immunosuppressive therapy\b', value, re.I):
+        raise ValueError('Do not describe the patient as receiving absent immunosuppressive therapy')
+
+
 def validate_repair(output, summary, blocks, question, patient):
     answer = output['answer']
     rationale = output['rationale']
@@ -267,19 +284,10 @@ def validate_repair(output, summary, blocks, question, patient):
         sections = [line for line in answer.splitlines() if line.strip()]
         if len(sections) != 2:
             raise ValueError('Give one line for screening and one line for vaccination')
-        screening, vaccination = sections
-        validate_prose_field('screening', screening)
-        validate_prose_field('vaccination', vaccination)
-        if not all(TIMING.search(line) for line in sections):
-            raise ValueError('State timing separately for screening and vaccination')
-        if re.search(r'\b(?:depression|anxiety)\b', answer, re.I):
-            raise ValueError('Keep the answer within infection screening and vaccination')
-        immune = current_or_proposed_immune_therapy(summary, blocks)
-        if immune and not TB.search(screening):
-            raise ValueError('Address TB screening in the documented current or proposed immune-modifying treatment context')
-        if not immune and re.search(
-                r'\b(?:receiving|on|currently taking) immunosuppressive therapy\b', rationale, re.I):
-            raise ValueError('Do not describe the patient as receiving absent immunosuppressive therapy')
+        for field, value in zip(('screening', 'vaccination'), sections):
+            validate_prose_field(field, value)
+            validate_q44_context(field, value, summary, blocks)
+        validate_q44_context('rationale', rationale, summary, blocks)
     if question == 'Q5.1' and plain == 'this patient is encouraged to have more foods and less foods':
         raise ValueError('Name food examples supported by the excerpt')
     if question == 'Q5.3' and summary['smoking'] != 'current smoker' and re.search(
@@ -299,16 +307,26 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
         instructions += (' The client worked example for this exact visit confirms escalation to advanced therapy. '
                          'Explain the choice from the recorded data and substantiate it with the retrieved guidelines.')
     payload = dict(question=spec['question'], rules=spec['rules'], **context_for(summary, blocks, question))
-    for attempt in range(2):
-        output = clinical.request_model_output(model, instructions, payload, passages, question, progress=progress)
-        try:
-            validate_repair(output, summary, blocks, question, patient)
-            break
-        except ValueError as error:
-            if attempt:
-                raise clinical.ModelOutputError(f'{question}: follow-up validation failed: {error}') from None
-            progress(f'{question}: retrying after follow-up validation: {error}')
-            instructions += '\nCorrect this validation issue: ' + str(error)
+    if question == 'Q4.4':
+        def check(field, value):
+            validate_q44_context(field, value, summary, blocks)
+
+        catalogue = q44.evidence_catalogue(passages)
+        payload = {**q44.build_payload(summary, blocks, passages, catalogue), **payload}
+        progress('Q4.4: requesting separate structured screening and vaccination fields')
+        raw = q44.generate_q44(model, payload, passages, catalogue, progress, guidance=GUIDANCE[question], check=check)
+        output = q44.validate_response(raw, passages, catalogue, check)
+    else:
+        for attempt in range(2):
+            output = clinical.request_model_output(model, instructions, payload, passages, question, progress=progress)
+            try:
+                validate_repair(output, summary, blocks, question, patient)
+                break
+            except ValueError as error:
+                if attempt:
+                    raise clinical.ModelOutputError(f'{question}: follow-up validation failed: {error}') from None
+                progress(f'{question}: retrying after follow-up validation: {error}')
+                instructions += '\nCorrect this validation issue: ' + str(error)
     flags = list(output['flags'])
     if question == 'Q4.4':
         flags.append(MISSING_DATA_FLAG)
@@ -327,11 +345,18 @@ def regenerate(model, question, summary, blocks, passages, patient, progress):
     return output
 
 
-def repair_patient(patient, questions, report, summary, selected, model, checkpoint, run_digest, progress):
+def repair_patient(patient, questions, report, summary, selected, model, checkpoint, run_digest, progress,
+                   *, previous_run_digest=None):
     blocks = report['blocks']
     ordered = tuple(question for question in clinical.QUESTIONS if question in questions)
-    fingerprint = digest(dict(run=run_digest, patient=patient, summary=summary, report=report, questions=ordered))
+    inputs = dict(patient=patient, summary=summary, report=report, questions=ordered)
+    fingerprint = digest(dict(run=run_digest, **inputs))
     saved = load_checkpoint(checkpoint, fingerprint, ordered)
+    if not checkpoint.exists() and previous_run_digest is not None:
+        previous = checkpoint.with_name(f'{previous_run_digest}-{patient}.json')
+        saved = load_checkpoint(previous, digest(dict(run=previous_run_digest, **inputs)), ordered)
+        if saved:
+            progress(f'[Patient {patient}] Found {len(saved)} blocks from the previous acceptance pilot')
     for question in ordered:
         report_progress = lambda message: progress(f'[Patient {patient}] {message}')
         if question in saved:
@@ -343,6 +368,8 @@ def repair_patient(patient, questions, report, summary, selected, model, checkpo
         saved[question] = blocks[question]
         save_checkpoint(checkpoint, fingerprint, saved)
         report_progress(f'{question}: acceptance draft saved')
+    if not checkpoint.exists():
+        save_checkpoint(checkpoint, fingerprint, saved)
 
 
 def publish(output, reports, targets, archive_sha, full, progress):
@@ -390,10 +417,12 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
     if not targets:
         raise ValueError('The audited reports did not match any configured repair targets')
     selected = select_passages(sorted({q for questions in targets.values() for q in questions}))
-    fingerprint = digest(dict(archive=archive_sha, model=model.runtime_profile(), sources=selected,
-                              code=[sha(path) for path in (Path(__file__), Path(clinical.__file__),
-                                    Path(clinical.__file__).with_name('questions_20261215.json'),
-                                    Path(clinical.__file__).with_name('reviewed_references.json'))]))
+    inputs = dict(archive=archive_sha, model=model.runtime_profile(), sources=selected)
+    shared_code = [sha(path) for path in (Path(clinical.__file__),
+                   Path(clinical.__file__).with_name('questions_20261215.json'),
+                   Path(clinical.__file__).with_name('reviewed_references.json'))]
+    fingerprint = digest(dict(**inputs, code=[sha(Path(__file__)), *shared_code, sha(Path(q44.__file__))]))
+    previous_fingerprint = digest(dict(**inputs, code=[PRE_STRUCTURED_Q44_ACCEPTANCE_CODE, *shared_code]))
     pilot = tuple(p for p in PILOT if p in targets) or tuple(sorted(targets)[:len(PILOT)])
     remaining = tuple(p for p in sorted(targets) if p not in pilot)
     patients = pilot + remaining if full else pilot
@@ -404,7 +433,7 @@ def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
         checkpoint = output / 'checkpoints' / f'{fingerprint}-{patient}.json'
         try:
             repair_patient(patient, targets[patient], reports[patient], summaries[patient], selected, model,
-                           checkpoint, fingerprint, progress)
+                           checkpoint, fingerprint, progress, previous_run_digest=previous_fingerprint)
         except clinical.ModelRequestError:
             raise
         except clinical.ModelOutputError as error:

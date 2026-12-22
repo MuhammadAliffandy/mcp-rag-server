@@ -112,6 +112,52 @@ class ClinicalAcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '62 verified'):
                 repair.audited_archive_sha(directory)
 
+    def test_q44_uses_separate_fields_and_retries_only_the_invalid_field(self):
+        passages = repair.retrieve_q44()
+        catalogue = repair.q44.evidence_catalogue(passages)
+        evidence_properties = repair.q44.question_format(passages, catalogue)['json_schema']['schema']['properties']['evidence']['properties']
+        choices = {key: {'quote_id': slot['properties']['quote_id']['enum'][0]}
+                   for key, slot in evidence_properties.items()}
+        draft = dict(screening='The test fixture mentions hepatitis B screening at baseline.',
+                     vaccination='The test fixture mentions influenza vaccination annually.',
+                     rationale='The test fixture checks whether independent prose survives a retry.', evidence=choices)
+        summary = deepcopy(self.summary)
+        summary['current_medications'] = [{'name': 'Synthetic therapy', 'drug_class': 'biologic',
+                                           'dose': 1, 'frequency': 'once daily', 'route': 'oral',
+                                           'start_date': '2025/01/01', 'years': 1.0}]
+        blocks = {**deepcopy(self.blocks), 'Q4.4': {'heading': 'Q4.4 Fixture', 'flags': []}}
+        requested = []
+
+        def bind(response_format, **kwargs):
+            required = response_format['json_schema']['schema']['required']
+            requested.append(required)
+            content = draft if 'vaccination' in required else {'screening': 'The fixture mentions an IGRA at baseline.'}
+            return SimpleNamespace(invoke=lambda _: SimpleNamespace(content=json.dumps(content), response_metadata={'done_reason': 'stop'}))
+
+        model = SimpleNamespace(bind=bind, runtime_profile=lambda: {'model': 'fixture'})
+        with patch.object(repair.clinical, 'request_model_output') as generic:
+            result = repair.regenerate(model, 'Q4.4', summary, blocks, passages, 1, lambda _: None)
+        generic.assert_not_called()
+        self.assertEqual(requested, [['screening', 'vaccination', 'rationale', 'evidence'], ['screening']])
+        self.assertEqual(result['answer'].splitlines(), ['The fixture mentions an IGRA at baseline.', draft['vaccination']])
+        self.assertEqual(len(result['evidence']), 3)
+
+    def test_migrates_verified_previous_pilot_checkpoint(self):
+        report = {'blocks': {'Q4.2': {'answer': 'Original'}, 'Q4.4': {'answer': 'Original'}}}
+        questions = ('Q4.2', 'Q4.4')
+        earlier = {'Q4.2': dict(answer='No. Synthetic fixture.', rationale='Fixture.', evidence=[])}
+        fingerprint = repair.digest(dict(run='previous', patient=1, summary=self.summary, report=report, questions=questions))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            repair.save_checkpoint(path / 'previous-1.json', fingerprint, earlier)
+            with patch.object(repair, 'regenerate', return_value={'answer': 'Synthetic Q4.4 draft.'}) as generate:
+                repair.repair_patient(1, questions, report, self.summary, {'Q4.2': [], 'Q4.4': []}, None,
+                                      path / 'current-1.json', 'current', lambda _: None, previous_run_digest='previous')
+            self.assertEqual([call.args[1] for call in generate.call_args_list], ['Q4.4'])
+            self.assertEqual(report['blocks']['Q4.2'], earlier['Q4.2'])
+            self.assertTrue((path / 'previous-1.json').is_file())
+            self.assertTrue((path / 'current-1.json').is_file())
+
 
 if __name__ == '__main__':
     unittest.main()
