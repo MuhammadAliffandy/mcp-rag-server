@@ -275,7 +275,7 @@ def run_canary(patient_id, output_dir, model):
 
 
 def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical_reports',canary_patient=None,
-                repair_q44=False, acceptance_plan=None, acceptance_full=False):
+                repair_q44=False, acceptance_plan=None, acceptance_full=False, clinical_acceptance=None):
     if platform.system()!='Linux' or platform.machine() not in {'x86_64','amd64'}:
         raise ValueError('Portable runtime requires Linux x86_64 on the DGX')
     if type(gpu) is not int or gpu<0 or not 1024<=port<=65535:raise ValueError('Invalid GPU or unprivileged port')
@@ -348,9 +348,10 @@ def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical
         if repair_q44:
             from repair_q44_rag import run_repair
             return run_repair(output_dir, model, progress=log)
-        if acceptance_plan is not None:
+        if acceptance_plan is not None or clinical_acceptance is not None:
             from repair_clinical_acceptance import run_acceptance
-            return run_acceptance(output_dir, model, acceptance_plan, full=acceptance_full, progress=log)
+            return run_acceptance(output_dir, model, acceptance_plan,
+                                  full=acceptance_full or clinical_acceptance == 'full', progress=log)
         return supervise(output_dir=output_dir,model=model,progress=log)
     finally:
         log('Stopping only the private server created by this job; checkpoints, cache and logs retained.')
@@ -377,6 +378,8 @@ def main():
                        help='Use DGX RAG to repair the 42 audited Q4.4 blocks and export a separate 62-report ZIP')
     modes.add_argument('--acceptance-plan', type=Path,
                        help='Use RAG to regenerate only the blocks in an audited acceptance plan, starting with its pilot')
+    modes.add_argument('--clinical-acceptance', choices=('pilot', 'full'),
+                       help='Derive the repair plan from the audited reports on this DGX and generate a review draft')
     parser.add_argument('--acceptance-full', action='store_true',
                         help='Continue from the verified acceptance pilot to the full review draft')
     args=parser.parse_args()

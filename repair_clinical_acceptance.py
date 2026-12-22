@@ -83,6 +83,16 @@ def read_plan(path):
     return data['archive_sha256'], targets
 
 
+def audited_archive_sha(output):
+    audit = json.loads((Path(output) / 'rag_q44_repair/archive_audit.json').read_text())
+    checksum = audit['archive_sha256']
+    if (audit['status'] != 'PASS' or not audit['manifest_checked']
+            or audit['verified_reports'] != len(PATIENT_IDS) or audit['matched_word_hashes'] != len(PATIENT_IDS)
+            or not re.fullmatch(r'[a-f0-9]{64}', checksum)):
+        raise ValueError('The DGX archive audit does not describe 62 verified reports')
+    return checksum
+
+
 def load_verified_reports(output, dataset, archive_sha):
     source = Path(output) / 'rag_q44_repair'
     manifest = json.loads((source / 'batch_manifest.json').read_text())
@@ -142,6 +152,61 @@ def normalize(text):
     return re.sub(r'[^a-z0-9]+', ' ', text.casefold()).strip()
 
 
+def repeated_sentence(answer):
+    sentences = [normalize(sentence) for sentence in re.split(r'(?<=[.!?])\s+', answer)]
+    return any(count > 1 for sentence, count in Counter(sentences).items() if len(sentence) >= 55)
+
+
+def current_or_proposed_immune_therapy(summary, blocks):
+    classes = {med['drug_class'] for med in summary['current_medications']}
+    proposed = blocks['Q2.3']['answer']
+    return bool(classes & CURRENT_IMMUNE_CLASSES or re.search(
+        r'^(?:the recommended next option is to )?(?:add an immunomodulator|escalate to advanced therapy|'
+        r'switch to or combine with another advanced therapy)', proposed, re.I))
+
+
+def select_targets(reports, summaries):
+    """Build the repair plan from audited structured reports already on DGX."""
+    targets = {patient: set() for patient in sorted(reports)}
+    q44_answers = Counter(normalize(report['blocks']['Q4.4']['answer']) for report in reports.values())
+    for patient, questions in targets.items():
+        blocks = reports[patient]['blocks']
+        summary = summaries[patient]
+        answers = {question: block['answer'] for question, block in blocks.items()}
+        # The worked example is a named acceptance test in the client specification.
+        if patient == 4 and summary['index_date'] == '2025/09/18' and EXPECTED_4 not in normalize(answers['Q2.3']):
+            questions.update(('Q2.3', 'Q4.4'))
+        if repeated_sentence(answers['Q3.2']):
+            questions.add('Q3.2')
+        if re.search(r'target drug level value and unit|\bor\s*:\s*no current evidence supports tdm', answers['Q4.2'], re.I):
+            questions.add('Q4.2')
+        meds = summary['current_medications'] + summary['past_medications']
+        if (re.search(r'\bACTH\b|\badrenal (?:recovery|axis)\b', answers['Q4.3'], re.I)
+                and not any(med['drug_class'] == 'steroid' for med in meds)):
+            questions.add('Q4.3')
+        q44 = answers['Q4.4']
+        screening, _, vaccination = q44.partition('\n')
+        reversed_remission = (summary['remission']['histologic'] == 'no' and summary['remission']['endoscopic'] == 'yes'
+                              and re.search(r'in histologic remission, but not endoscopic remission',
+                                            blocks['Q4.4']['rationale'], re.I))
+        if (q44_answers[normalize(q44)] > 1 or q44.casefold().startswith('screening for infections with tests')
+                or not TIMING.search(vaccination) or reversed_remission
+                or (current_or_proposed_immune_therapy(summary, blocks) and not TB.search(screening))):
+            questions.add('Q4.4')
+        diet = normalize(answers['Q5.1'])
+        if (diet == 'this patient is encouraged to have more foods and less foods'
+                or ('enteral nutrition' in diet and 'crohn' in diet)):
+            questions.add('Q5.1')
+        if summary['smoking'] != 'current smoker' and re.search(
+                r'\b(?:the patient|she|he) should (?:quit|stop) smoking\b', answers['Q5.3'], re.I):
+            questions.add('Q5.3')
+        if not answers['Q6.3'].startswith(('Not applicable', 'Cannot be determined')) and (
+                normalize(answers['Q6.2']) == normalize(answers['Q6.3'])):
+            questions.update(('Q6.2', 'Q6.3'))
+    return {patient: tuple(question for question in clinical.QUESTIONS if question in questions)
+            for patient, questions in targets.items() if questions}
+
+
 def measurements(text):
     return {re.sub(r'\s+', '', match.group().casefold()).replace('μg', 'ug').replace('µg', 'ug')
             .replace('–', '-').replace('to', '-') for match in TDM_MEASUREMENT.finditer(text)}
@@ -183,8 +248,7 @@ def validate_repair(output, summary, blocks, question, patient):
         if question in {'Q4.2', 'Q4.4'}:
             raise ValueError('Address the recorded current therapy and explain any evidence or history limitations')
         return
-    sentences = [normalize(sentence) for sentence in re.split(r'(?<=[.!?])\s+', answer)]
-    if any(count > 1 for sentence, count in Counter(sentences).items() if len(sentence) >= 55):
+    if repeated_sentence(answer):
         raise ValueError('Remove repeated sentences from Answer')
     if question == 'Q2.3' and patient == 4 and EXPECTED_4 not in plain:
         raise ValueError('For the dated worked example, select the clinician-confirmed advanced-therapy option')
@@ -210,14 +274,10 @@ def validate_repair(output, summary, blocks, question, patient):
             raise ValueError('State timing separately for screening and vaccination')
         if re.search(r'\b(?:depression|anxiety)\b', answer, re.I):
             raise ValueError('Keep the answer within infection screening and vaccination')
-        classes = {med['drug_class'] for med in summary['current_medications']}
-        proposed = blocks['Q2.3']['answer']
-        immune = classes & CURRENT_IMMUNE_CLASSES or re.search(
-            r'^(?:the recommended next option is to )?(?:add an immunomodulator|escalate to advanced therapy|switch to or combine with another advanced therapy)',
-            proposed, re.I)
+        immune = current_or_proposed_immune_therapy(summary, blocks)
         if immune and not TB.search(screening):
             raise ValueError('Address TB screening in the documented current or proposed immune-modifying treatment context')
-        if not CURRENT_IMMUNE_CLASSES & classes and not immune and re.search(
+        if not immune and re.search(
                 r'\b(?:receiving|on|currently taking) immunosuppressive therapy\b', rationale, re.I):
             raise ValueError('Do not describe the patient as receiving absent immunosuppressive therapy')
     if question == 'Q5.1' and plain == 'this patient is encouraged to have more foods and less foods':
@@ -297,7 +357,7 @@ def publish(output, reports, targets, archive_sha, full, progress):
             word, structured = export_pair(report, staging, f'Patient_{pid}_{index}', clinical.export_docx)
             rows.append(dict(patient_id=pid, status='SUCCESS', index_date=index, report_docx=word.name,
                              report_sha256=sha(word), report_json=structured.name, report_json_sha256=sha(structured),
-                             regenerated_questions=list(targets[pid])))
+                             regenerated_questions=list(targets.get(pid, ()))))
         manifest = dict(entered_date=ENTERED_DATE, status='COMPLETE', archive=filename if full else None,
                         clinical_review='PENDING', baseline_archive_sha256=archive_sha, patients=rows)
         if full:
@@ -318,17 +378,25 @@ def publish(output, reports, targets, archive_sha, full, progress):
     return dict(status='COMPLETE', output=str(destination))
 
 
-def run_acceptance(output_dir, model, plan, full=False, progress=print):
-    archive_sha, targets = read_plan(plan)
+def run_acceptance(output_dir, model, plan=None, full=False, progress=print):
+    archive_sha, targets = read_plan(plan) if plan is not None else (audited_archive_sha(output_dir), None)
     reports, summaries = load_verified_reports(output_dir, ClinicalDataset(), archive_sha)
     output = Path(output_dir) / 'clinical_acceptance'
     output.mkdir(mode=0o700, exist_ok=True)
+    if targets is None:
+        targets = select_targets(reports, summaries)
+        atomic_json(output / 'acceptance_plan.json', dict(archive_sha256=archive_sha,
+                                                         entered_date=ENTERED_DATE, patients=targets))
+    if not targets:
+        raise ValueError('The audited reports did not match any configured repair targets')
     selected = select_passages(sorted({q for questions in targets.values() for q in questions}))
     fingerprint = digest(dict(archive=archive_sha, model=model.runtime_profile(), sources=selected,
                               code=[sha(path) for path in (Path(__file__), Path(clinical.__file__),
                                     Path(clinical.__file__).with_name('questions_20261215.json'),
                                     Path(clinical.__file__).with_name('reviewed_references.json'))]))
-    patients = (*PILOT, *(p for p in sorted(targets) if p not in PILOT)) if full else PILOT
+    pilot = tuple(p for p in PILOT if p in targets) or tuple(sorted(targets)[:len(PILOT)])
+    remaining = tuple(p for p in sorted(targets) if p not in pilot)
+    patients = pilot + remaining if full else pilot
     progress(f'Acceptance mode {"batch" if full else "pilot"}: {len(patients)} patients; '
              f'{sum(len(targets[p]) for p in patients)} selected questions.')
     failed = []
@@ -342,9 +410,9 @@ def run_acceptance(output_dir, model, plan, full=False, progress=print):
         except clinical.ModelOutputError as error:
             failed.append(patient)
             progress(f'[Patient {patient}] {error}')
-        if patient == PILOT[-1] and failed:
+        if patient == pilot[-1] and failed:
             break
     if failed:
         progress(f'Acceptance draft paused. Unresolved anonymous IDs: {failed}. Checkpoints retained.')
         return dict(status='COMPLETE_WITH_FAILURES', failed=failed)
-    return publish(output, {p: reports[p] for p in patients}, targets, archive_sha, full, progress)
+    return publish(output, reports if full else {p: reports[p] for p in patients}, targets, archive_sha, full, progress)

@@ -1,6 +1,8 @@
 from copy import deepcopy
+import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -76,6 +78,39 @@ class ClinicalAcceptanceTests(unittest.TestCase):
             for key in self.blocks:
                 self.assertEqual(report['blocks'][key], original['blocks'][key])
             self.assertTrue(checkpoint.is_file())
+
+    def test_builds_and_saves_plan_from_audited_server_reports(self):
+        blocks = {key: {'answer': 'Synthetic fixture.', 'rationale': 'Synthetic fixture.'}
+                  for key in repair.clinical.QUESTIONS}
+        blocks['Q4.2']['answer'] = 'Yes, with target drug level value and unit.'
+        blocks['Q4.4']['answer'] = 'Concrete screening at baseline.\nVaccination annually.'
+        blocks['Q5.3']['answer'] = 'The patient should quit smoking and enhance activity.'
+        for question in ('Q6.2', 'Q6.3'):
+            blocks[question]['answer'] = 'Not applicable: synthetic fixture.'
+        reports = {1: {'blocks': blocks}}
+        summaries = {1: self.summary}
+        model = SimpleNamespace(runtime_profile=lambda: {'model': 'fixture'})
+        checksum = 'a' * 64
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'rag_q44_repair'
+            source.mkdir()
+            audit = dict(archive_sha256=checksum, status='PASS', manifest_checked=True,
+                         verified_reports=62, matched_word_hashes=62)
+            (source / 'archive_audit.json').write_text(json.dumps(audit))
+            with patch.object(repair, 'load_verified_reports', return_value=(reports, summaries)) as load, \
+                 patch.object(repair, 'select_passages', return_value={}), \
+                 patch.object(repair, 'repair_patient') as regenerate, \
+                 patch.object(repair, 'publish', return_value={'status': 'COMPLETE'}):
+                self.assertEqual(repair.run_acceptance(directory, model, progress=lambda _: None)['status'], 'COMPLETE')
+            self.assertEqual(load.call_args.args[2], checksum)
+            self.assertEqual(regenerate.call_args.args[1], ('Q4.2', 'Q5.3'))
+            plan = json.loads((Path(directory) / 'clinical_acceptance/acceptance_plan.json').read_text())
+            self.assertEqual(plan['archive_sha256'], checksum)
+            self.assertEqual(plan['patients'], {'1': ['Q4.2', 'Q5.3']})
+            audit['matched_word_hashes'] = 61
+            (source / 'archive_audit.json').write_text(json.dumps(audit))
+            with self.assertRaisesRegex(ValueError, '62 verified'):
+                repair.audited_archive_sha(directory)
 
 
 if __name__ == '__main__':
