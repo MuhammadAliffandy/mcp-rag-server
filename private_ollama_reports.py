@@ -274,7 +274,8 @@ def run_canary(patient_id, output_dir, model):
     return {'status': 'COMPLETE'}
 
 
-def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical_reports',canary_patient=None):
+def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical_reports',canary_patient=None,
+                repair_q44=False):
     if platform.system()!='Linux' or platform.machine() not in {'x86_64','amd64'}:
         raise ValueError('Portable runtime requires Linux x86_64 on the DGX')
     if type(gpu) is not int or gpu<0 or not 1024<=port<=65535:raise ValueError('Invalid GPU or unprivileged port')
@@ -344,6 +345,9 @@ def run_private(gpu,port=11435,runtime_dir='runtime_ollama',output_dir='clinical
             raise RuntimeError('Private model did not use GPU; refusing an unintended CPU batch')
         if canary_patient is not None:
             return run_canary(canary_patient, output_dir, model)
+        if repair_q44:
+            from repair_q44_rag import run_repair
+            return run_repair(output_dir, model, progress=log)
         return supervise(output_dir=output_dir,model=model,progress=log)
     finally:
         log('Stopping only the private server created by this job; checkpoints, cache and logs retained.')
@@ -363,8 +367,11 @@ def main():
     parser.add_argument('--port',type=int,default=11435)
     parser.add_argument('--runtime-dir',default='runtime_ollama')
     parser.add_argument('--output-dir',default='clinical_reports')
-    parser.add_argument('--canary-patient', type=int,
-                        help='Resume one failed patient from a checkpoint copy and write to a separate directory')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--canary-patient', type=int,
+                       help='Resume one failed patient from a checkpoint copy and write to a separate directory')
+    modes.add_argument('--repair-q44', action='store_true',
+                       help='Use DGX RAG to repair the 42 audited Q4.4 blocks and export a separate 62-report ZIP')
     args=parser.parse_args()
     try:
         with batch_lock(args.output_dir):result=run_private(**vars(args))

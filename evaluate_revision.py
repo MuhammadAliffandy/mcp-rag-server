@@ -28,6 +28,7 @@ TEST_MODULES = [
     'tests.test_supervised_recovery',
     'tests.test_report_output_budget',
     'tests.test_private_ollama',
+    'tests.test_rag_q44_repair',
 ]
 
 
